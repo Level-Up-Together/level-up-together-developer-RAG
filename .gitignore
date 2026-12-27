@@ -1,0 +1,37 @@
+# 내려받은 문서와 색인. 이 레포는 공개라서 올리지 않는다.
+data/
+sources.yml
+
+# 색인 파일
+*.sqlite
+*.sqlite3
+*.db
+index/
+
+# 내려받은 임베딩 모델
+models/
+.cache/
+
+# 비밀값이 들어갈 수 있는 파일
+.env
+.env.*
+!.env.example
+*.pem
+*.p8
+*.p12
+*.jks
+*.keystore
+*.key
+*_rsa
+credentials*.json
+*service-account*.json
+
+# 파이썬 · 노드
+__pycache__/
+.venv/
+node_modules/
+
+# 편집기 · 운영체제
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 커밋 전에 비밀값 검사를 돌린다.
+# 켜는 법: git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/check-secrets.sh"
