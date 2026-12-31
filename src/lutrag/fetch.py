@@ -107,13 +107,25 @@ def read_page(path: str) -> tuple[dict, str]:
     return meta, text.lstrip("\n")
 
 
+def _file_has_secret(path: str, allow_lines: set[str]) -> bool:
+    with open(path, encoding="utf-8", newline="") as f:
+        content = f.read()
+    meta, body = read_page(path)
+    found = secretscan.scan(content) + secretscan.scan(raw_values(meta) + "\n" + body)
+    return any(f.key not in allow_lines for f in found)
+
+
 def _load_manifest(path: str) -> dict:
+    """받은 쪽 목록. 파일 모양이나 비밀값 검사 규칙이 바뀌었으면 비운다(모든 쪽을 다시 받아 다시 검사한다)."""
+    fresh = {"format": FORMAT, "rules": secretscan.RULES_VERSION, "pages": {}}
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if data.get("format") == FORMAT else {"format": FORMAT, "pages": {}}
     except (FileNotFoundError, ValueError):
-        return {"format": FORMAT, "pages": {}}
+        return fresh
+    if data.get("format") != FORMAT or data.get("rules") != secretscan.RULES_VERSION:
+        return fresh
+    return data
 
 
 def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[str] | None = None,
@@ -182,8 +194,11 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
             file_path = os.path.join(pages_dir, f"{pid}.md")
             if old.get("version") == version and old.get("path") == path_str and (
                     old.get("blocked") or os.path.exists(file_path)):
-                result.same += 1
-                continue
+                if not old.get("blocked") and _file_has_secret(file_path, allow_lines):
+                    pass  # 받아 둔 파일이 지금 규칙에 걸린다. 다시 받아 다시 판단한다
+                else:
+                    result.same += 1
+                    continue
             try:
                 full = client._call("GET", f"/api/v2/pages/{pid}", {"body-format": "storage"}) or {}
                 storage = ((full.get("body") or {}).get("storage") or {}).get("value") or ""

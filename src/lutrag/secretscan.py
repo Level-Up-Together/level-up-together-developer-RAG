@@ -18,6 +18,9 @@ __all__ = ["Finding", "scan", "line_key"]
 
 ALLOW_MARK = "secret-check:allow"
 
+# 검사 규칙의 판. 규칙을 바꾸면 올린다. 내려받은 쪽을 모두 다시 받아 다시 검사한다.
+RULES_VERSION = "2027-01-01.3"
+
 _PATTERNS: list[tuple[str, re.Pattern]] = [
     ("AWS 액세스 키", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}")),
     ("Google API 키", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
@@ -69,6 +72,20 @@ def _decorated_exempt(m: re.Match) -> bool:
     return is_table and (keyword == "token" or keyword.startswith("api")) and _looks_like_name(value)
 
 
+def _decorated_found(line: str) -> bool:
+    """꾸민 대입이 있는가. 예외로 넘긴 값 안에서도 다시 찾는다.
+
+    "| token | client_secret | 값 |" 에서 첫 매치(token → client_secret)는 이름이라 넘기지만,
+    그 값 안의 "secret" 부터 다시 찾아 "secret | 값" 을 잡는다.
+    """
+    pos = 0
+    while (m := _DECORATED_ASSIGN.search(line, pos)) is not None:
+        if not _decorated_exempt(m):
+            return True
+        pos = m.start(3)
+    return False
+
+
 _KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _BASE64_LINE = re.compile(r"^[A-Za-z0-9+/=]{40,}$")
@@ -93,8 +110,7 @@ def scan(text: str) -> list[Finding]:
         if ALLOW_MARK in line:
             continue
         kinds = {kind for kind, pattern in _PATTERNS if pattern.search(line)}
-        if "비밀번호 · 키 대입" not in kinds and any(
-                not _decorated_exempt(m) for m in _DECORATED_ASSIGN.finditer(line)):
+        if "비밀번호 · 키 대입" not in kinds and _decorated_found(line):
             kinds.add("비밀번호 · 키 대입")
         for kind, _ in _PATTERNS:
             if kind in kinds:

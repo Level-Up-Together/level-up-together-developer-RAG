@@ -319,3 +319,33 @@ class SecurityFixes2Test(unittest.TestCase):
             r = fetch(cfg, data, _FakeClient({"1": title}, {"1": 1}))
             self.assertEqual(len(r.blocked), 1)
             self.assertNotIn("Hq7Zp2", r.blocked[0][1])
+
+
+class SecurityFixes3Test(unittest.TestCase):
+    def test_keyword_inside_exempt_value_is_scanned_again(self):
+        from lutrag import secretscan
+        fake = "Hq7Zp2Lx9Wv4Ty8R"  # secret-check:allow (검사용 가짜 값)
+        self.assertTrue(secretscan.scan(f"| token | client_secret | {fake} |"))  # secret-check:allow (검사용 가짜 값)
+        self.assertTrue(secretscan.scan(f"| api_key | client_secret | {fake} |"))  # secret-check:allow (검사용 가짜 값)
+        self.assertFalse(secretscan.scan("| token | client_secret_name | 설명 |"))
+
+    def test_rules_change_refetches_and_stale_file_is_rescanned(self):
+        with tempfile.TemporaryDirectory() as data:
+            cfg = {"confluence": {"site": "x.atlassian.net", "spaces": ["S"]}}
+            client = _FakeClient({"1": "가"}, {"1": 1})
+            fetch(cfg, data, client)
+            path = os.path.join(data, "pages", "1.md")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("**password**: Hq7Zp2Lx9Wv4Ty8R\n")  # secret-check:allow (검사용 가짜 값)
+            client.bodies = 0
+            r = fetch(cfg, data, client)  # 버전은 같지만 파일이 지금 규칙에 걸려 다시 받는다
+            self.assertEqual((r.same, r.downloaded, client.bodies), (0, 1, 1))
+            with open(path, encoding="utf-8") as f:
+                self.assertNotIn("Hq7Zp2", f.read())
+            manifest = os.path.join(data, "pages", "manifest.json")
+            m = json.load(open(manifest, encoding="utf-8"))
+            m["rules"] = "옛 규칙"
+            json.dump(m, open(manifest, "w", encoding="utf-8"))
+            client.bodies = 0
+            r = fetch(cfg, data, client)
+            self.assertEqual((r.same, r.downloaded), (0, 1))
