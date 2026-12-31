@@ -98,9 +98,28 @@ class SecretScanTest(unittest.TestCase):
         self.assertEqual(self.kinds(example), [])
         real = "\n".join([begin] + ["Ab3+/9" * 10 + "abcd"] * 6 + [end])
         self.assertEqual(self.kinds(real), ["개인 키"])
-        one_line = begin + "Ab3+/9" * 40 + end  # 줄바꿈 없이 붙인 키
         self.assertEqual(self.kinds(begin + "\n" + "Ab3+/9" * 40 + "\n" + end), ["개인 키"])
-        self.assertIsInstance(one_line, str)
+
+    def test_private_key_hidden_shapes_are_caught(self):
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        end = "-----END " + "RSA PRIVATE KEY-----"
+        body = "Ab3+/9" * 40
+        one_line = begin + body + end  # 줄바꿈 없이 붙인 키
+        self.assertEqual(self.kinds("앞 글\n" + one_line + "\n뒤 글"), ["개인 키"])
+        escaped = 'private-key: "' + begin + "\\n" + body[:64] + "\\n" + body[64:] + "\\n" + end + '\\n"'
+        self.assertEqual(self.kinds(escaped), ["개인 키"])  # 설정 파일처럼 \n 글자로 이어 쓴 키
+        pem = "\n".join([begin, "Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-128-CBC,0011", "", body[:64], body[64:128], body[128:], end])
+        self.assertEqual(self.kinds(pem), ["개인 키"])  # PEM 머리 줄이 있어도
+        (found,) = secretscan.scan("첫 줄\n" + one_line)
+        self.assertEqual(found.line, 2)
+        self.assertNotIn("Ab3", repr(found))
+
+    def test_short_key_like_text_is_not_a_key(self):
+        begin = "-----BEGIN " + "PRIVATE KEY-----"
+        end = "-----END " + "PRIVATE KEY-----"
+        self.assertEqual(self.kinds("(" + begin + " 형식)"), [])
+        self.assertEqual(self.kinds(begin + "...\n" + end), [])
+        self.assertEqual(self.kinds(begin + "\nMIIEv...\n" + end), [])
 
 
 if __name__ == "__main__":

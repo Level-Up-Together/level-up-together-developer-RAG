@@ -421,7 +421,10 @@ def make_plan(config: dict, config_dir: str, *, fetch: bool = False,
 
     by_file = {(p.doc.repo.name, p.doc.path): p for p in plan.pages if p.parent is None}
     for page in plan.pages:
-        page.content = render_content(page, by_file)
+        try:
+            page.content = render_content(page, by_file)
+        except Exception:  # 변환기의 잘못이 문서 하나에 걸려도 전체를 멈추지 않는다. 글자 그대로 넣는다
+            page.content = md2storage.code_macro(page.markdown)
         parts = [FORMAT_VERSION, page.title, page.content] + (["archived"] if page.archived else [])
         page.digest = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
     plan.all_titles = {p.title for p in plan.pages}
@@ -512,7 +515,7 @@ class SyncResult:
     created: list[str] = field(default_factory=list)
     updated: list[str] = field(default_factory=list)
     same: list[str] = field(default_factory=list)
-    failed: list[tuple[str, str]] = field(default_factory=list)
+    failed: list[tuple] = field(default_factory=list)  # (제목, 까닭, HTTP 상태 — 모르면 0)
     orphans: list[tuple[str, str]] = field(default_factory=list)  # (id, 제목)
     trashed: list[str] = field(default_factory=list)
 
@@ -571,7 +574,7 @@ def sync(plan: Plan, client: Confluence, config: dict, *, apply: bool, prune: bo
             if apply:
                 log(f"  올림 {written}: {page.title}")
         except (ConfluenceError, RuntimeError) as e:
-            result.failed.append((page.title, str(e)))
+            result.failed.append((page.title, str(e), getattr(e, "status", 0)))
             log(f"  실패: {page.title} — {e}")
 
     # 레포에서 사라진 문서의 복사본을 찾는다. 이번에 읽은 레포의 것만 본다.
@@ -599,7 +602,7 @@ def sync(plan: Plan, client: Confluence, config: dict, *, apply: bool, prune: bo
                     client.trash_page(page_id)
                     result.trashed.append(title)
                 except ConfluenceError as e:
-                    result.failed.append((title, str(e)))
+                    result.failed.append((title, str(e), e.status))
     return result
 
 
@@ -663,7 +666,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("--clone 은 --repos-dir 과 함께 쓴다.", file=sys.stderr)
         return 2
     out = (lambda *a, **k: None) if args.quiet else print
+    if args.quiet:
+        # 공개 실행 기록용. 문서 제목·레포 이름·서버 응답이 섞인 글은 찍지 않는다
+        try:
+            return _main(args, out)
+        except Exception as e:  # 예상하지 못한 오류도 자세한 글(문서 내용이 섞일 수 있다) 없이 끝낸다
+            print(f"멈췄다: {type(e).__name__}. 자세한 내용은 내 컴퓨터에서 scripts/mirror 로 본다.", file=sys.stderr)
+            return 1
+    return _main(args, out)
 
+
+def _main(args: argparse.Namespace, out) -> int:
     try:
         config = load_config(args.config)
         plan = make_plan(config, os.path.dirname(os.path.abspath(args.config)),
@@ -671,7 +684,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                          repos_dir=args.repos_dir,
                          clone_token=os.environ.get("LUTRAG_GITHUB_TOKEN", "") if args.clone else None)
     except (ConfigError, miniyaml.YamlError) as e:
-        print(f"설정 오류: {e}", file=sys.stderr)
+        print("설정 오류." if args.quiet else f"설정 오류: {e}", file=sys.stderr)
         return 2
 
     if args.quiet:
@@ -704,7 +717,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             out("들어간 계정의 이름은 읽지 못했다. 이어서 한다.")
         result = sync(plan, client, config, apply=args.apply, prune=args.prune, limit=args.limit, log=out)
     except ConfluenceError as e:
-        print(f"멈췄다: {e}", file=sys.stderr)
+        print(f"멈췄다: Confluence 응답 {e.status}." if args.quiet else f"멈췄다: {e}", file=sys.stderr)
         return 1
 
     did = "올렸다" if args.apply else "올릴 것이다"
@@ -718,9 +731,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         for note in plan.notes:
             out(f"  {note}")
     if result.failed:
-        print(f"실패 {len(result.failed)}개")
-        for title, why in result.failed[:30]:
-            print(f"  {why}" if args.quiet else f"  {title} — {why}")
+        if args.quiet:
+            codes = sorted({str(status) for _, _, status in result.failed})
+            print(f"실패 {len(result.failed)}개 (HTTP 상태: {', '.join(codes)})")
+        else:
+            print(f"실패 {len(result.failed)}개")
+            for title, why, _ in result.failed[:30]:
+                print(f"  {title} — {why}")
         return 1
     if plan.blocked:
         print("비밀값 검사에 걸린 문서가 있어 그 문서는 올리지 않았다. 내 컴퓨터에서 scripts/mirror 로 어느 문서인지 본다.")

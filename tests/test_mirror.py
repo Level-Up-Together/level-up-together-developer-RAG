@@ -352,6 +352,26 @@ class EndToEndTest(unittest.TestCase):
         self.assertNotIn("SECRET.md", printed)
         self.assertNotIn("README.md", printed)
 
+    def test_main_quiet_hides_details_on_errors(self):
+        import contextlib, io
+        cfg = os.path.join(self.tmp.name, "bad.yml")
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write("mirror:\n  repos:\n    - name: secret-repo-name\n      path: demo\n")  # folder_id 없음
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mirror.main(["--config", cfg, "--quiet"]), 2)
+            self.assertEqual(mirror.main(["--config", cfg]), 2)
+        quiet, loud = err.getvalue().splitlines()[0], err.getvalue().splitlines()[1]
+        self.assertNotIn("secret-repo-name", quiet)
+        self.assertIn("secret-repo-name", loud)
+
+    def test_one_bad_document_does_not_stop_the_plan(self):
+        from unittest import mock
+        with mock.patch.object(mirror, "render_content", side_effect=[RuntimeError("x")] + [""] * 10):
+            plan = self.plan()
+        self.assertEqual(len(plan.pages), 6)
+        self.assertIn('ac:name="code"', plan.pages[0].content)
+
     def test_missing_folder_id_is_a_config_error(self):
         del self.config["mirror"]["repos"][0]["folder_id"]
         with self.assertRaises(mirror.ConfigError):

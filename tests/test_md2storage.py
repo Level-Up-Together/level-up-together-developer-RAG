@@ -77,10 +77,19 @@ class ConvertTest(unittest.TestCase):
         self.assertTrue(m.is_well_formed(out))
         self.assertIn("굵게", out)
 
+    def test_placeholder_characters_from_input_are_removed(self):
+        for text in ["\ue0000\ue001 `코드` \ue0000\ue001", "&#xe000;0&#xE001; `x`", "&#57344;1&#57345;",
+                     "`\ue0000\ue001`", "**\ue0005\ue001**"]:
+            out = m.convert(text)
+            self.assertTrue(m.is_well_formed(out), repr(text))
+            self.assertNotIn("\ue000", out)
+            self.assertNotIn("\ue001", out)
+
     def test_output_is_always_well_formed(self):
         rnd = random.Random(7)
         pieces = ["*", "**", "_", "`", "``", "[", "]", "(", ")", "<", ">", "&", "|", "#", "- ", "1. ", "> ",
-                  "\n", "\n\n", "```", "~~", "!", "글자", "a", " ", "<br>", "<a href='x'>", "</a>", "---", "]]>"]
+                  "\n", "\n\n", "```", "~~", "!", "글자", "a", " ", "<br>", "<a href='x'>", "</a>", "---", "]]>",
+                  "\ue000", "\ue001", "0", "7", "&#xe000;", "&#57345;"]
         for _ in range(400):
             text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 60)))
             self.assertTrue(m.is_well_formed(m.convert(text)), repr(text))

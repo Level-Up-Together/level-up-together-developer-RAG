@@ -49,8 +49,11 @@ _QUOTE = re.compile(r"^\s{0,3}>\s?")
 _TASK = re.compile(r"^\[([ xX])\]\s+(.*)$", re.S)
 _BAD_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 
-_OPEN, _CLOSE = "", ""
+_OPEN, _CLOSE = "\ue000", "\ue001"  # 사용자 영역 글자. 문서에서 들어오면 지운다
 _PLACEHOLDER = re.compile(_OPEN + r"(\d+)" + _CLOSE)
+_SENTINELS = re.compile("[" + _OPEN + _CLOSE + "]")
+# html.unescape 가 자리표시 글자를 만들어 내지 못하게, 그 글자가 되는 문자 참조를 먼저 지운다
+_SENTINEL_ENTITY = re.compile(r"&#(?:[xX]0*[eE]00[01]|0*5734[45]);?")
 
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _ESCAPED = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|<>~])")
@@ -157,7 +160,7 @@ def plain_text(md: str) -> str:
 
 def inline(text: str) -> str:
     """한 줄 안의 마크다운 표시를 바꾼다. 틀어지면 글자 그대로 돌려준다."""
-    text = _BAD_XML.sub("", text)
+    text = _SENTINELS.sub("", _BAD_XML.sub("", text))
     try:
         out = _Inline().run(text)
     except RecursionError:
@@ -175,9 +178,19 @@ class _Inline:
 
     def run(self, text: str) -> str:
         s = self.mark(text)
-        while _PLACEHOLDER.search(s):
-            s = _PLACEHOLDER.sub(lambda m: self.store[int(m.group(1))], s)
-        return s
+        done: dict[int, str] = {}
+
+        def piece(i: int) -> str:
+            # 조각은 자기보다 먼저 만든(번호가 작은) 조각만 가리킬 수 있다. 그래서 끝없이 돌지 않는다.
+            if i not in done:
+                done[i] = _PLACEHOLDER.sub(
+                    lambda m: piece(int(m.group(1))) if int(m.group(1)) < i else "", self.store[i]
+                )
+            return done[i]
+
+        return _PLACEHOLDER.sub(
+            lambda m: piece(int(m.group(1))) if int(m.group(1)) < len(self.store) else "", s
+        )
 
     def mark(self, s: str) -> str:
         s = _CODE_SPAN.sub(self._code, s)
@@ -192,7 +205,7 @@ class _Inline:
         s = _SUMMARY.sub(lambda m: self.keep("<strong>" + self.mark(m.group(1)) + "</strong>"), s)
         s = _KBD.sub(self._small_tag, s)
         s = _HTML_DROP.sub("", s)
-        s = _esc(html.unescape(s))
+        s = _esc(html.unescape(_SENTINEL_ENTITY.sub("", s)))
         s = _BOLD.sub(r"<strong>\1</strong>", s)
         s = _BOLD_U.sub(r"<strong>\1</strong>", s)
         s = _STRIKE.sub(r"<s>\1</s>", s)
@@ -282,7 +295,7 @@ def convert(md: str, link: Optional[LinkResolver] = None) -> str:
 
     `link` 는 레포 안의 파일로 가는 링크를 어디로 보낼지 정한다 (`LinkResolver`).
     """
-    md = _BAD_XML.sub("", md.replace("\r\n", "\n").replace("\r", "\n"))
+    md = _SENTINELS.sub("", _BAD_XML.sub("", md.replace("\r\n", "\n").replace("\r", "\n")))
     token = _resolver.set(link)
     try:
         out = _render([line.expandtabs(4) for line in md.split("\n")])

@@ -67,30 +67,38 @@ def scan(text: str) -> list[Finding]:
         for kind, pattern in _PATTERNS:
             if pattern.search(line):
                 found.append(Finding(kind, no, line_key(line)))
-        if _KEY_BEGIN.search(line) and _looks_like_real_key(lines, no - 1):
+        m = _KEY_BEGIN.search(line)
+        if m and _looks_like_real_key(line[m.end():], lines[no : no + 80]):
             found.append(Finding("개인 키", no, line_key(line)))
     return found
 
 
-def _looks_like_real_key(lines: list[str], i: int) -> bool:
+_PEM_HEADER = re.compile(r"^[A-Za-z][A-Za-z-]*:\s")  # Proc-Type: 4,ENCRYPTED / DEK-Info: … 같은 머리 줄
+_EDGE = "`>|\"',;\\ \t"
+MIN_KEY_BODY = 100
+
+
+def _looks_like_real_key(same_line_rest: str, next_lines: list[str]) -> bool:
     """머리말 뒤에 실제 키 본문이 있는가.
 
-    문서에는 "키는 이렇게 생겼다"는 예시로 머리말 한 줄만 적는 일이 있다. 그것은 비밀값이 아니다.
-    머리말 뒤에 base64 줄이 이어지거나, 끝 표시까지의 글자가 충분히 길면 진짜 키로 본다.
+    문서에는 "키는 이렇게 생겼다"는 예시로 머리말만 적는 일이 있다. 그것은 비밀값이 아니다.
+    머리말 뒤(같은 줄 포함)에 base64 글자가 100자 넘게 이어지면 진짜 키로 본다.
+    설정 파일처럼 줄바꿈을 `\n` 글자로 이어 쓴 키도 줄로 풀어서 본다.
     """
-    tail = lines[i + 1 : i + 80]
-    body_chars = 0
-    base64_lines = 0
-    for line in tail:
-        s = line.strip().strip("`>|\"' ")
-        if _KEY_END.search(s):
-            return body_chars >= 100
-        if _BASE64_LINE.match(s):
-            base64_lines += 1
-            body_chars += len(s)
-        elif s and base64_lines == 0 and not re.fullmatch(r"[A-Za-z0-9+/=]+", s):
-            # 머리말 바로 뒤가 보통 글이면 예시다
-            return False
-        else:
-            body_chars += len(re.sub(r"[^A-Za-z0-9+/=]", "", s))
-    return base64_lines >= 3
+    tail = same_line_rest + "\n" + "\n".join(next_lines)
+    tail = tail.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+    body = 0
+    for raw in tail.split("\n"):
+        end = _KEY_END.search(raw)
+        piece = raw[: end.start()] if end else raw
+        s = piece.strip(_EDGE)
+        if s and _PEM_HEADER.match(s):
+            continue
+        if s and not re.fullmatch(r"[A-Za-z0-9+/=]+", s):
+            if body == 0:
+                return False  # 머리말 바로 뒤가 보통 글이면 예시다
+            break
+        body += len(s)
+        if end or body >= MIN_KEY_BODY:
+            break
+    return body >= MIN_KEY_BODY
