@@ -195,7 +195,10 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
             if old.get("version") == version and old.get("path") == path_str and (
                     old.get("blocked") or os.path.exists(file_path)):
                 if not old.get("blocked") and _file_has_secret(file_path, allow_lines):
-                    pass  # 받아 둔 파일이 지금 규칙에 걸린다. 다시 받아 다시 판단한다
+                    # 받아 둔 파일이 지금 규칙에 걸린다. 먼저 지우고 다시 받아 다시 판단한다.
+                    # 다시 받기가 실패해도 걸린 글이 남지 않는다
+                    os.remove(file_path)
+                    known.pop(pid, None)
                 else:
                     result.same += 1
                     continue

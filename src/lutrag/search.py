@@ -107,7 +107,63 @@ class Hit:
     score: float
 
 
-def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
+def embed_text(title: str, heading: list[str], text: str) -> str:
+    """임베딩에 넣는 글. 쪽 제목과 위의 제목들을 앞에 붙인다. 너무 길면 자른다."""
+    head = " › ".join([title] + [h for h in heading if h not in title])
+    return f"{head}\n\n{text}"[:4000]
+
+
+EMBED_CACHE = "embeddings.sqlite"
+
+
+def _embed_chunks(data_dir: str, con: sqlite3.Connection, embedder, *, batch: int = 16, log=None) -> tuple[int, int]:
+    """조각마다 임베딩을 만들어 색인의 vectors 표에 넣는다. 전에 만든 것은 캐시에서 다시 쓴다.
+
+    캐시 열쇠는 (모델, 글)의 해시다. 바뀐 조각만 새로 만든다.
+    """
+    import hashlib
+    from . import embed as E
+
+    cache = sqlite3.connect(os.path.join(data_dir, EMBED_CACHE))
+    cache.execute("CREATE TABLE IF NOT EXISTS emb(key TEXT PRIMARY KEY, vec BLOB)")
+    rows = con.execute("SELECT c.id, p.title, c.heading, c.text FROM chunks c JOIN pages p ON p.id = c.page_id").fetchall()
+    todo: list[tuple[int, str, str]] = []
+    keys: dict[int, str] = {}
+    for cid, title, heading, text in rows:
+        t = embed_text(title, json.loads(heading), text)
+        key = hashlib.sha256(f"{embedder.model_id}\0{t}".encode("utf-8")).hexdigest()
+        keys[cid] = key
+        todo.append((cid, key, t))
+    have = {k for (k,) in cache.execute("SELECT key FROM emb")}
+    missing = [(cid, key, t) for cid, key, t in todo if key not in have]
+    done = 0
+    for i in range(0, len(missing), batch):
+        part = missing[i:i + batch]
+        vecs = embedder.embed([t for _, _, t in part])
+        cache.executemany("INSERT OR REPLACE INTO emb VALUES (?, ?)", [(k, E.to_blob(v)) for (_, k, _), v in zip(part, vecs)])
+        cache.commit()
+        done += len(part)
+        if log and (done % 320 < batch or done == len(missing)):
+            log(f"  임베딩 {done}/{len(missing)}")
+    con.execute("CREATE TABLE vectors(chunk_id INTEGER PRIMARY KEY, vec BLOB)")
+    for cid, key in keys.items():
+        (blob,) = cache.execute("SELECT vec FROM emb WHERE key = ?", (key,)).fetchone()
+        con.execute("INSERT INTO vectors VALUES (?, ?)", (cid, blob))
+    used = set(keys.values())
+    stale = [k for k in have if k not in used]  # 지금 색인에서 쓰지 않는 임베딩은 지운다
+    cache.executemany("DELETE FROM emb WHERE key = ?", [(k,) for k in stale])
+    cache.commit()
+    cache.close()
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('embed_model', ?)", (embedder.model_id,))
+    return len(missing), len(rows) - len(missing)
+
+
+def _has_secret(text: str, allow_lines: set[str]) -> bool:
+    return any(f.key not in allow_lines for f in secretscan.scan(text))
+
+
+def build_index(data_dir: str, *, max_chars: int = 1500, embedder=None, log=None,
+                allow_lines: set[str] | None = None) -> tuple[int, int]:
     pages_dir = os.path.join(data_dir, PAGES_DIR)
     tmp = os.path.join(data_dir, INDEX_FILE + ".tmp")
     if os.path.exists(tmp):
@@ -122,15 +178,18 @@ def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
         CREATE VIRTUAL TABLE fts USING fts5(title, body, tokenize="unicode61 remove_diacritics 0");
         """
     )
-    n_docs = n_chunks = 0
+    n_docs = n_chunks = skipped = 0
+    allow = allow_lines or set()
     names = sorted(n for n in os.listdir(pages_dir) if n.endswith(".md")) if os.path.isdir(pages_dir) else []
     for name in names:
         path = os.path.join(pages_dir, name)
         with open(path, encoding="utf-8", newline="") as f:
-            if secretscan.scan(f.read()):  # 내려받을 때 걸렀지만, 색인 전에 머리 정보까지 한 번 더 본다
+            if _has_secret(f.read(), allow):  # 내려받을 때 걸렀지만, 색인 전에 머리 정보까지 한 번 더 본다
+                skipped += 1
                 continue
         meta, body = read_page(path)
-        if secretscan.scan(raw_values(meta)):  # JSON 을 푼 머리 정보 값도 본다
+        if _has_secret(raw_values(meta), allow):  # JSON 을 푼 머리 정보 값도 본다
+            skipped += 1
             continue
         pid = name[:-3]
         title = meta.get("title") or ""
@@ -151,6 +210,12 @@ def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
                         (cur.lastrowid, " ".join(tokens(head)), " ".join(tokens(c.text))))
             n_chunks += 1
     con.execute("INSERT INTO meta VALUES ('schema', ?), ('built_at', ?)", (SCHEMA, time.strftime("%Y-%m-%dT%H:%M:%S")))
+    if skipped and log:
+        log(f"비밀값 검사에 걸려 색인에서 뺀 쪽 {skipped}개")
+    if embedder is not None:
+        made, reused = _embed_chunks(data_dir, con, embedder, log=log)
+        if log:
+            log(f"뜻 색인: 새로 만든 임베딩 {made}개 · 다시 쓴 것 {reused}개")
     con.commit()
     con.close()
     os.replace(tmp, os.path.join(data_dir, INDEX_FILE))
@@ -161,12 +226,76 @@ def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
 STATUS_BOOST = {"current": 1.15, "record": 1.0, "archived": 0.7}
 
 
+RRF_K = 60  # 두 순위를 합칠 때 쓰는 값 (Reciprocal Rank Fusion 의 흔한 값)
+
+
 class Searcher:
-    def __init__(self, data_dir: str):
+    """mode: lexical(낱말) · semantic(뜻) · hybrid(둘을 합침) · auto(뜻 색인이 있으면 hybrid)"""
+
+    def __init__(self, data_dir: str, embedder=None):
         self.path = os.path.join(data_dir, INDEX_FILE)
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"색인이 없다: {self.path}. 먼저 `scripts/rag index` 를 돈다.")
         self.con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False)
+        self.embedder = embedder
+        self._vectors: list | None = None
+
+    def has_vectors(self) -> bool:
+        return bool(self.con.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'vectors'").fetchone()) and bool(
+            self.con.execute("SELECT 1 FROM vectors LIMIT 1").fetchone())
+
+    def _mode(self, mode: str) -> str:
+        if mode == "auto":
+            return "hybrid" if self.embedder is not None and self.has_vectors() else "lexical"
+        return mode
+
+    def _load_vectors(self) -> list:
+        if self._vectors is None:
+            from .embed import from_blob
+            self._vectors = [(cid, from_blob(b), st) for cid, b, st in self.con.execute(
+                "SELECT v.chunk_id, v.vec, p.status FROM vectors v JOIN chunks c ON c.id = v.chunk_id "
+                "JOIN pages p ON p.id = c.page_id")]
+        return self._vectors
+
+    def _hits(self, ids_scores: list[tuple[int, float]]) -> list[Hit]:
+        if not ids_scores:
+            return []
+        q = ",".join("?" * len(ids_scores))
+        rows = {r[0]: r for r in self.con.execute(
+            f"SELECT c.id, c.page_id, p.title, c.heading, c.text, p.status, p.updated, p.url, p.path "
+            f"FROM chunks c JOIN pages p ON p.id = c.page_id WHERE c.id IN ({q})", [i for i, _ in ids_scores])}
+        return [Hit(r[0], r[1], r[2], json.loads(r[3]), r[4], r[5], r[6], r[7], r[8], s)
+                for i, s in ids_scores if (r := rows.get(i))]
+
+    def semantic(self, query: str, *, limit: int = 50, include_archived: bool = False) -> list[Hit]:
+        if self.embedder is None or not self.has_vectors():
+            return []
+        from .embed import dot
+        qv = self.embedder.embed([query])[0]
+        scored = [(cid, dot(qv, v) * STATUS_BOOST.get(st, 1.0)) for cid, v, st in self._load_vectors()
+                  if include_archived or st != "archived"]
+        scored.sort(key=lambda x: -x[1])
+        return self._hits(scored[:limit])
+
+    def hybrid(self, query: str, *, limit: int = 50, include_archived: bool = False) -> list[Hit]:
+        """두 순위를 RRF 로 합친다: 점수 = Σ 1 / (60 + 순위). 한쪽에만 있어도 들어간다."""
+        lex = self.lexical(query, limit=limit, include_archived=include_archived)
+        sem = self.semantic(query, limit=limit, include_archived=include_archived)
+        fused: dict[int, float] = {}
+        for ranked in (lex, sem):
+            for rank, h in enumerate(ranked, 1):
+                fused[h.chunk_id] = fused.get(h.chunk_id, 0.0) + 1.0 / (RRF_K + rank)
+        order = sorted(fused.items(), key=lambda x: -x[1])[:limit]
+        return self._hits(order)
+
+    def ranked(self, query: str, *, limit: int = 50, include_archived: bool = False, mode: str = "auto") -> list[Hit]:
+        mode = self._mode(mode)
+        if mode == "semantic":
+            return self.semantic(query, limit=limit, include_archived=include_archived)
+        if mode == "hybrid":
+            return self.hybrid(query, limit=limit, include_archived=include_archived)
+        return self.lexical(query, limit=limit, include_archived=include_archived)
 
     def close(self) -> None:
         self.con.close()
@@ -190,11 +319,12 @@ class Searcher:
         hits.sort(key=lambda h: -h.score)
         return hits[:limit]
 
-    def search(self, query: str, *, k: int = 5, include_archived: bool = False, per_page: int = 2) -> list[Hit]:
+    def search(self, query: str, *, k: int = 5, include_archived: bool = False, per_page: int = 2,
+               mode: str = "auto") -> list[Hit]:
         """상위 조각. 한 쪽에서 `per_page` 개까지만 고른다."""
         out: list[Hit] = []
         count: dict[str, int] = {}
-        for h in self.lexical(query, limit=max(50, k * 6), include_archived=include_archived):
+        for h in self.ranked(query, limit=max(50, k * 6), include_archived=include_archived, mode=mode):
             if count.get(h.page_id, 0) >= per_page:
                 continue
             count[h.page_id] = count.get(h.page_id, 0) + 1
@@ -203,10 +333,10 @@ class Searcher:
                 break
         return out
 
-    def pages(self, query: str, *, k: int = 5, include_archived: bool = False) -> list[str]:
+    def pages(self, query: str, *, k: int = 5, include_archived: bool = False, mode: str = "auto") -> list[str]:
         """상위 쪽 ID (채점용)."""
         seen: list[str] = []
-        for h in self.lexical(query, limit=200, include_archived=include_archived):
+        for h in self.ranked(query, limit=200, include_archived=include_archived, mode=mode):
             if h.page_id not in seen:
                 seen.append(h.page_id)
             if len(seen) >= k:

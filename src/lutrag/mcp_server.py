@@ -19,6 +19,7 @@ import sys
 import traceback
 from typing import Any, Callable, Optional
 
+from .embed import EmbedError, stop_on_signal
 from .search import INDEX_FILE, Searcher, format_hits
 
 __all__ = ["serve", "Server"]
@@ -87,8 +88,9 @@ class ToolError(Exception):
 
 
 class Server:
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, embedder=None):
         self.data_dir = data_dir
+        self.embedder = embedder
         self._searcher: Optional[Searcher] = None
         self._mtime = 0.0
 
@@ -101,7 +103,7 @@ class Server:
         if self._searcher is None or mtime != self._mtime:
             if self._searcher is not None:
                 self._searcher.close()
-            self._searcher = Searcher(self.data_dir)
+            self._searcher = Searcher(self.data_dir, self.embedder)
             self._mtime = mtime
         return self._searcher
 
@@ -111,10 +113,17 @@ class Server:
         if not query:
             raise ToolError("query 가 비었다.")
         limit = max(1, min(15, int(args.get("limit") or 6)))
-        hits = self.searcher().search(query, k=limit, include_archived=bool(args.get("include_archived")))
+        searcher = self.searcher()
+        note = ""
+        try:
+            hits = searcher.search(query, k=limit, include_archived=bool(args.get("include_archived")))
+        except EmbedError as e:  # 임베딩 서버가 안 뜨면 낱말 색인만으로 찾는다
+            print(f"뜻 색인을 쓰지 못함: {e}", file=sys.stderr)
+            hits = searcher.search(query, k=limit, include_archived=bool(args.get("include_archived")), mode="lexical")
+            note = "(뜻 색인을 쓰지 못해 낱말로만 찾았다)\n\n"
         if not hits:
-            return "찾은 것이 없다. 다른 낱말(영어 이름, 오류 코드, 화면 이름)로 다시 찾아본다."
-        return format_hits(hits)
+            return note + "찾은 것이 없다. 다른 낱말(영어 이름, 오류 코드, 화면 이름)로 다시 찾아본다."
+        return note + format_hits(hits)
 
     def read_doc(self, args: dict) -> str:
         page = self.searcher().page(str(args.get("page_id") or "").strip())
@@ -194,10 +203,29 @@ class _RpcError(Exception):
         self.code, self.message = code, message
 
 
-def serve(data_dir: str, stdin=None, stdout=None) -> int:
+def serve(data_dir: str, stdin=None, stdout=None, embedder=None) -> int:
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
-    server = Server(data_dir)
+    server = Server(data_dir, embedder)
+    if embedder is not None:
+        stop_on_signal(embedder)
+        # 첫 질문을 기다리게 하지 않으려고 임베딩 서버를 미리 띄운다
+        import threading
+
+        def warm():
+            try:
+                embedder.start()
+            except EmbedError as e:
+                print(f"뜻 색인을 쓰지 못함: {e}", file=sys.stderr)
+        threading.Thread(target=warm, daemon=True).start()
+    try:
+        return _loop(server, stdin, stdout)
+    finally:
+        if embedder is not None:
+            embedder.close()
+
+
+def _loop(server: Server, stdin, stdout) -> int:
     for line in stdin:
         line = line.strip()
         if not line:

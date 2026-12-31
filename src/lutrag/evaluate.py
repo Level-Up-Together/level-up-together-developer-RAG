@@ -31,7 +31,7 @@ def score(searcher, questions: list[dict], *, k: int = 5, mode: str = "lexical")
     rows = []
     for item in questions:
         q, expect = str(item["q"]), [str(e) for e in item.get("expect") or []]
-        ids = searcher.pages(q, k=k, mode=mode) if mode != "lexical" else searcher.pages(q, k=k)
+        ids = searcher.pages(q, k=k, mode=mode)
         titles = [searcher.page(i)["title"] for i in ids]
         rank = next((n for n, t in enumerate(titles, 1) if _match(t, expect)), 0)
         rows.append({"q": q, "kind": str(item.get("kind") or "-"), "rank": rank, "titles": titles, "expect": expect})
@@ -52,14 +52,24 @@ def _summary(rows: list[dict], k: int) -> str:
     return "\n".join(out)
 
 
-def run_eval(data_dir: str, path: str, *, k: int = 5, verbose: bool = False, mode: str = "lexical") -> int:
+def run_eval(data_dir: str, path: str, *, k: int = 5, verbose: bool = False, mode: str = "all",
+             embedder=None) -> int:
     if not os.path.exists(path):
         print(f"시험 질문 파일이 없다: {path}", file=sys.stderr)
         return 2
     questions = (miniyaml.load(path) or {}).get("questions") or []
-    rows = score(Searcher(data_dir), questions, k=k, mode=mode)
-    print(f"시험 질문 {len(rows)}개 · 상위 {k}개 쪽 · 방식 {mode}")
-    print(_summary(rows, k))
+    searcher = Searcher(data_dir, embedder)
+    modes = ["lexical", "semantic", "hybrid"] if mode == "all" else [mode]
+    if embedder is None or not searcher.has_vectors():
+        if mode != "lexical":
+            print("뜻 색인이 없어 낱말 색인만 채점한다 (모델 파일과 `scripts/rag index` 가 필요하다)")
+        modes = ["lexical"]
+    rows = []
+    for m in modes:
+        rows = score(searcher, questions, k=k, mode=m)
+        print(f"시험 질문 {len(rows)}개 · 상위 {k}개 쪽 · 방식 {m}")
+        print(_summary(rows, k))
+    # 아래 자세한 목록은 마지막 방식의 것이다
     misses = [r for r in rows if not r["rank"]]
     if misses:
         print(f"\n못 찾은 질문 {len(misses)}개")

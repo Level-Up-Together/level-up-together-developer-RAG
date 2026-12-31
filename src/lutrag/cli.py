@@ -32,6 +32,13 @@ def _data_dir(config: dict, config_path: str) -> str:
     return os.path.normpath(os.path.join(base, str((config.get("search") or {}).get("data_dir") or "data")))
 
 
+def _embedder(config: dict, config_path: str, data_dir: str, *, want: bool = True):
+    if not want:
+        return None
+    from .embed import from_config
+    return from_config(config, os.path.dirname(os.path.abspath(config_path)), data_dir)
+
+
 def _client(config: dict):
     from .confluence import Confluence
     c = config.get("confluence") or {}
@@ -47,17 +54,22 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="rag", description="Level Up Together 개발 문서 검색 도구")
     ap.add_argument("--config", default="sources.yml")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("update", help="fetch 와 index 를 차례로 돈다")
+    up = sub.add_parser("update", help="fetch 와 index 를 차례로 돈다")
+    up.add_argument("--no-embed", action="store_true", help="뜻 색인을 만들지 않는다")
     sub.add_parser("fetch", help="Confluence 에서 바뀐 쪽만 내려받는다")
-    sub.add_parser("index", help="내려받은 쪽으로 색인을 만든다")
+    ix = sub.add_parser("index", help="내려받은 쪽으로 색인을 만든다")
+    ix.add_argument("--no-embed", action="store_true", help="뜻 색인을 만들지 않는다")
     s = sub.add_parser("search", help="찾는다")
     s.add_argument("query")
     s.add_argument("-k", type=int, default=5)
     s.add_argument("--all", action="store_true", help="보관(doc-archived) 문서도 찾는다")
+    s.add_argument("--mode", default="auto", choices=["auto", "lexical", "semantic", "hybrid"])
     e = sub.add_parser("eval", help="시험 질문으로 채점한다")
     e.add_argument("--questions", default="", help="시험 질문 파일 (기본: <data>/eval/questions.yml)")
     e.add_argument("-k", type=int, default=5)
     e.add_argument("-v", "--verbose", action="store_true", help="틀린 질문을 자세히 본다")
+    e.add_argument("--mode", default="all", choices=["all", "lexical", "semantic", "hybrid"],
+                   help="all = 세 방식을 모두 채점해 견준다")
     sub.add_parser("serve", help="MCP 서버로 뜬다 (표준 입출력)")
     args = ap.parse_args(argv)
 
@@ -82,24 +94,40 @@ def main(argv=None) -> int:
 
     if args.cmd in ("index", "update"):
         from .search import build_index
-        n_docs, n_chunks = build_index(data_dir)
-        print(f"색인을 만들었다: 문서 {n_docs}개 · 조각 {n_chunks}개")
+        emb = _embedder(config, args.config, data_dir, want=not args.no_embed)
+        try:
+            allow = {str(x) for x in ((config.get("mirror") or {}).get("allow_lines") or [])}
+            n_docs, n_chunks = build_index(data_dir, embedder=emb, log=print, allow_lines=allow)
+        finally:
+            if emb:
+                emb.close()
+        print(f"색인을 만들었다: 문서 {n_docs}개 · 조각 {n_chunks}개" + ("" if emb else " · 뜻 색인 없음 (낱말 색인만)"))
         return 1 if failed else 0
 
     if args.cmd == "search":
         from .search import Searcher, format_hits
-        hits = Searcher(data_dir).search(args.query, k=args.k, include_archived=args.all)
+        emb = _embedder(config, args.config, data_dir, want=args.mode != "lexical")
+        try:
+            hits = Searcher(data_dir, emb).search(args.query, k=args.k, include_archived=args.all, mode=args.mode)
+        finally:
+            if emb:
+                emb.close()
         print(format_hits(hits) if hits else "찾은 것이 없다.")
         return 0
 
     if args.cmd == "eval":
         from .evaluate import run_eval
         path = args.questions or os.path.join(data_dir, "eval", "questions.yml")
-        return run_eval(data_dir, path, k=args.k, verbose=args.verbose)
+        emb = _embedder(config, args.config, data_dir, want=args.mode != "lexical")
+        try:
+            return run_eval(data_dir, path, k=args.k, verbose=args.verbose, mode=args.mode, embedder=emb)
+        finally:
+            if emb:
+                emb.close()
 
     if args.cmd == "serve":
         from .mcp_server import serve
-        return serve(data_dir)
+        return serve(data_dir, embedder=_embedder(config, args.config, data_dir))
     return 2
 
 

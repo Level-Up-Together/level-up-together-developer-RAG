@@ -140,7 +140,7 @@ class IndexAndSearchTest(unittest.TestCase):
 class EvaluateTest(unittest.TestCase):
     def test_rank_is_first_matching_title(self):
         class Fake:
-            def pages(self, q, k=5):
+            def pages(self, q, k=5, mode="lexical"):
                 return ["a", "b"]
 
             def page(self, pid):
@@ -349,3 +349,104 @@ class SecurityFixes3Test(unittest.TestCase):
             client.bodies = 0
             r = fetch(cfg, data, client)
             self.assertEqual((r.same, r.downloaded), (0, 1))
+
+
+class SecurityFixes4Test(unittest.TestCase):
+    def test_later_keyword_in_key_cell_is_checked(self):
+        from lutrag import secretscan
+        self.assertTrue(secretscan.scan("| token password | SignupPasswordField |"))
+        self.assertTrue(secretscan.scan("| API key / secret | SignupPasswordField |"))
+        self.assertFalse(secretscan.scan("| token | SignupTokenField |"))
+
+    def test_flagged_file_is_removed_even_if_refetch_fails(self):
+        with tempfile.TemporaryDirectory() as data:
+            cfg = {"confluence": {"site": "x.atlassian.net", "spaces": ["S"]}}
+            client = _FakeClient({"1": "가"}, {"1": 1})
+            fetch(cfg, data, client)
+            path = os.path.join(data, "pages", "1.md")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("**password**: Hq7Zp2Lx9Wv4Ty8R\n")  # secret-check:allow (검사용 가짜 값)
+
+            class Broken(_FakeClient):
+                def _call(self, method, p, query=None):
+                    from lutrag.confluence import ConfluenceError
+                    raise ConfluenceError(500, method, p, "실패")
+
+            r = fetch(cfg, data, Broken({"1": "가"}, {"1": 1}))
+            self.assertEqual(len(r.failed), 1)
+            self.assertFalse(os.path.exists(path))
+
+    def test_index_respects_allow_lines(self):
+        with tempfile.TemporaryDirectory() as data:
+            pages = os.path.join(data, "pages")
+            os.makedirs(pages)
+            line = "password = Hq7Zp2Lx9Wv4Ty8R"  # secret-check:allow (검사용 가짜 값)
+            _write_page(pages, "1", "쪽", line)
+            from lutrag import secretscan
+            self.assertEqual(search.build_index(data)[0], 0)
+            self.assertEqual(search.build_index(data, allow_lines={secretscan.line_key(line)})[0], 1)
+
+
+class _FakeEmbedder:
+    """낱말 몇 개로 뜻을 흉내 내는 가짜 임베딩. "길드장"과 "길드 마스터"를 같은 뜻으로 본다."""
+
+    model_id = "fake:1"
+    AXES = [("길드장", "마스터"), ("구독", "결제"), ("탑",)]
+
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, texts):
+        from lutrag.embed import normalize
+        self.calls += 1
+        return [normalize([1.0 if any(w in t for w in axis) else 0.01 for axis in self.AXES]) for t in texts]
+
+    def close(self):
+        pass
+
+
+class SemanticTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        pages = os.path.join(self.tmp.name, "pages")
+        os.makedirs(pages)
+        _write_page(pages, "1", "승계 규칙", "## 규칙\n\n마스터가 오래 쉬면 다른 사람에게 넘긴다. " * 3)
+        _write_page(pages, "2", "구독 원장", "## 원장\n\n구독 결제를 한 줄씩 적는다. " * 3)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_vectors_are_built_and_cached(self):
+        emb = _FakeEmbedder()
+        search.build_index(self.tmp.name, embedder=emb)
+        self.assertEqual(emb.calls, 1)
+        emb2 = _FakeEmbedder()
+        logs = []
+        search.build_index(self.tmp.name, embedder=emb2, log=logs.append)
+        self.assertEqual(emb2.calls, 0)  # 글이 같으면 다시 만들지 않는다
+        self.assertIn("새로 만든 임베딩 0개", logs[-1])
+
+    def test_semantic_finds_synonym_that_lexical_misses(self):
+        search.build_index(self.tmp.name, embedder=_FakeEmbedder())
+        s = search.Searcher(self.tmp.name, _FakeEmbedder())
+        self.assertEqual(s.pages("길드장", k=1, mode="lexical"), [])
+        self.assertEqual(s.pages("길드장", k=1, mode="semantic"), ["1"])
+        self.assertEqual(s.pages("길드장", k=1, mode="auto"), ["1"])  # 뜻 색인이 있으면 합쳐 찾는다
+
+    def test_auto_without_embedder_is_lexical(self):
+        search.build_index(self.tmp.name, embedder=_FakeEmbedder())
+        s = search.Searcher(self.tmp.name)
+        self.assertEqual(s._mode("auto"), "lexical")
+
+    def test_mcp_falls_back_to_lexical_when_embedding_fails(self):
+        from lutrag.embed import EmbedError
+        search.build_index(self.tmp.name, embedder=_FakeEmbedder())
+
+        class Down(_FakeEmbedder):
+            def embed(self, texts):
+                raise EmbedError("꺼짐")
+
+        server = mcp_server.Server(self.tmp.name, Down())
+        out = server.search_docs({"query": "구독 결제"})
+        self.assertIn("낱말로만 찾았다", out)
+        self.assertIn("구독 원장", out)

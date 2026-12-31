@@ -64,3 +64,8 @@ status_labels:
 # 검색 도구가 내려받은 쪽과 색인을 두는 곳. 이 파일 기준 경로다. 비우면 data.
 search:
   data_dir: data
+  # 뜻 색인 (임베딩). 모델 파일이 없으면 낱말 색인만 쓴다. 받는 법은 README "뜻 색인".
+  embedding:
+    model: models/bge-m3-q8_0.gguf   # 이 파일 기준 경로
+    server: llama-server             # brew install llama.cpp
+    # enabled: false                 # 뜻 색인을 끄려면
