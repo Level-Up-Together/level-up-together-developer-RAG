@@ -35,6 +35,9 @@ mirror:
       folder_id: "0000000002"
       title: h1                        # 쪽 제목을 "<레포> · <문서 첫 제목>" 으로 (없으면 경로)
       status: from_text                # Status·상태 줄이 Superseded·폐기·기각이면 doc-archived
+    - glob: "docs/FEATURES.md"
+      repo: my-backend                 # 이 레포의 파일에만 건다 (없으면 모든 레포)
+      folder_id: "0000000004"
   allow_lines: []                      # 비밀값 검사에 잘못 걸린 줄의 지문. 도구가 알려 준 값을 적는다
   repos:
     - name: my-backend

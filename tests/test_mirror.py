@@ -333,6 +333,13 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(len(plan.pages), 6)
         self.assertTrue(any(n.startswith("gone:") for n in plan.notes))
 
+    def test_route_can_be_limited_to_one_repo(self):
+        self.config["mirror"]["routes"].insert(0, {"glob": "docs/FEATURES.md", "folder_id": "OTHER", "repo": "다른레포"})
+        self.config["mirror"]["routes"].insert(0, {"glob": "README.md", "folder_id": "TOP", "repo": "demo"})
+        by = {p.title: p for p in self.plan().pages}
+        self.assertEqual(by["demo › README.md"].folder_id, "TOP")  # 이 레포의 규칙은 걸린다
+        self.assertEqual(by["demo › docs/FEATURES.md"].folder_id, "DEMO")  # 다른 레포의 규칙은 걸리지 않는다
+
     def test_repos_dir_overrides_path(self):
         self.config["mirror"]["repos"][0]["path"] = "somewhere/else"
         plan = mirror.make_plan(self.config, "/", repos_dir=self.tmp.name)

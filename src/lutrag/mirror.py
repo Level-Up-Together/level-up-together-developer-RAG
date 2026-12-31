@@ -401,7 +401,9 @@ def make_plan(config: dict, config_dir: str, *, fetch: bool = False,
             plan.docs.append(doc)
 
     for doc in plan.docs:
-        route = next((r for r in routes if _matches(doc.path, [str(r["glob"])])), {})
+        route = next((r for r in routes
+                      if (not r.get("repo") or str(r["repo"]) == doc.repo.name)
+                      and _matches(doc.path, [str(r["glob"])])), {})
         folder = str(route.get("folder_id") or doc.repo.folder_id)
         title = doc.repo.name + SEP + doc.path
         if route.get("title") == "h1" and first_heading(doc.text):
