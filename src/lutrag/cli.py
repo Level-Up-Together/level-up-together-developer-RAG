@@ -73,14 +73,18 @@ def main(argv=None) -> int:
             print(f"  비밀값 검사에 걸려 두지 않음: {title} ({pid}) — {', '.join(kinds)}")
         for title, why in r.failed:
             print(f"  실패: {title} — {why}")
-        if args.cmd == "fetch" or r.failed:
+        if args.cmd == "fetch":
             return 1 if r.failed else 0
+        # 일부가 실패해도 색인은 다시 만든다. 지운 쪽·걸린 쪽이 옛 색인에 남지 않게 하려는 것이다
+        failed = bool(r.failed)
+    else:
+        failed = False
 
     if args.cmd in ("index", "update"):
         from .search import build_index
         n_docs, n_chunks = build_index(data_dir)
         print(f"색인을 만들었다: 문서 {n_docs}개 · 조각 {n_chunks}개")
-        return 0
+        return 1 if failed else 0
 
     if args.cmd == "search":
         from .search import Searcher, format_hits

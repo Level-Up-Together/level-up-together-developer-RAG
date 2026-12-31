@@ -125,10 +125,12 @@ def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
     n_docs = n_chunks = 0
     names = sorted(n for n in os.listdir(pages_dir) if n.endswith(".md")) if os.path.isdir(pages_dir) else []
     for name in names:
-        meta, body = read_page(os.path.join(pages_dir, name))
-        if secretscan.scan(body):  # 내려받을 때 걸렀지만, 색인 전에 한 번 더 본다
-            continue
-        pid = meta.get("id") or name[:-3]
+        path = os.path.join(pages_dir, name)
+        with open(path, encoding="utf-8", newline="") as f:
+            if secretscan.scan(f.read()):  # 내려받을 때 걸렀지만, 색인 전에 머리 정보까지 한 번 더 본다
+                continue
+        meta, body = read_page(path)
+        pid = name[:-3]
         title = meta.get("title") or ""
         # 본문 맨 위의 "# 쪽 제목" 은 조각마다 제목으로 따로 넣으므로 뺀다
         body_wo_title = re.sub(r"^#\s+.*\n+", "", body, count=1)
@@ -136,7 +138,7 @@ def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
             "INSERT INTO pages VALUES (?,?,?,?,?,?,?,?,?,?)",
             (pid, title, meta.get("path", ""), meta.get("status", "record"), meta.get("updated", ""),
              meta.get("url", ""), meta.get("origin", ""), json.dumps(meta.get("labels") or [], ensure_ascii=False),
-             int(meta.get("version") or 0), body),
+             int(meta.get("version") or 0) if str(meta.get("version") or "0").isdigit() else 0, body),
         )
         n_docs += 1
         for c in chunker.split(body_wo_title, max_chars=max_chars) or [chunker.Chunk(text=title)]:
@@ -163,6 +165,9 @@ class Searcher:
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"색인이 없다: {self.path}. 먼저 `scripts/rag index` 를 돈다.")
         self.con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False)
+
+    def close(self) -> None:
+        self.con.close()
 
     def lexical(self, query: str, *, limit: int = 50, include_archived: bool = False) -> list[Hit]:
         fq = _fts_query(query)

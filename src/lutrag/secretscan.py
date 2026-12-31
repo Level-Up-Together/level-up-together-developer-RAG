@@ -41,6 +41,27 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ),
 ]
 
+# 마크다운 꾸밈(**굵게**, `코드`)과 표 칸(| 키 | 값 |)으로 쓴 대입.
+# Confluence 쪽을 글로 바꾸면 굵은 글씨·코드·표가 이 모양이 된다. 위의 대입 규칙은 이 모양을 놓친다.
+# 표에서는 키 뒤에 짧은 말("| DB password (dev) |")이 붙어도 본다.
+# 다만 값이 코드 이름 모양(purchase_token, refreshTokenExpiry)이면 비밀값으로 보지 않는다.
+# 표의 "token" 칸에는 필드 이름이 자주 들어가기 때문이다.
+_DECORATED_ASSIGN = re.compile(
+    r"(?i)(?:password|passwd|secret|token|api[_-]?key|비밀번호)"
+    r"(?:[\"'`* ]*[:=]|[^|\n]{0,24}\|)[\"'`* ]*"
+    r"([A-Za-z0-9+/_!@#%^&*-]{12,})"
+)
+_WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+
+
+def _looks_like_name(value: str) -> bool:
+    """값이 숫자·기호 없는 코드 이름(낱말 이음)인가. 낱말이 평균 3.5글자 이상이어야 이름으로 본다."""
+    if re.search(r"[^A-Za-z_-]", value):
+        return False
+    words = [w for piece in re.split(r"[_-]+", value) if piece for w in _WORD.findall(piece)]
+    return bool(words) and sum(map(len, words)) / len(words) >= 3.5
+
+
 _KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _BASE64_LINE = re.compile(r"^[A-Za-z0-9+/=]{40,}$")
@@ -64,8 +85,12 @@ def scan(text: str) -> list[Finding]:
     for no, line in enumerate(lines, 1):
         if ALLOW_MARK in line:
             continue
-        for kind, pattern in _PATTERNS:
-            if pattern.search(line):
+        kinds = {kind for kind, pattern in _PATTERNS if pattern.search(line)}
+        if "비밀번호 · 키 대입" not in kinds and any(
+                not _looks_like_name(m.group(1)) for m in _DECORATED_ASSIGN.finditer(line)):
+            kinds.add("비밀번호 · 키 대입")
+        for kind, _ in _PATTERNS:
+            if kind in kinds:
                 found.append(Finding(kind, no, line_key(line)))
         m = _KEY_BEGIN.search(line)
         if m and _looks_like_real_key(line[m.end():], lines[no : no + 80]):

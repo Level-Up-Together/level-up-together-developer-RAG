@@ -99,6 +99,8 @@ class Server:
         except OSError:
             raise ToolError("색인이 아직 없다. 레포 폴더에서 `scripts/rag update` 를 먼저 돈다.")
         if self._searcher is None or mtime != self._mtime:
+            if self._searcher is not None:
+                self._searcher.close()
             self._searcher = Searcher(self.data_dir)
             self._mtime = mtime
         return self._searcher

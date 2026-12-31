@@ -17,7 +17,6 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Optional
 
 from . import secretscan, storage2text
 from .confluence import Confluence, ConfluenceError
@@ -25,7 +24,7 @@ from .confluence import Confluence, ConfluenceError
 __all__ = ["fetch", "FetchResult", "status_of", "read_page", "PAGES_DIR"]
 
 PAGES_DIR = "pages"
-FORMAT = "1"  # 파일 모양이 바뀌면 올린다. 그러면 모든 쪽을 다시 만든다
+FORMAT = "2"  # 파일 모양이 바뀌면 올린다. 그러면 모든 쪽을 다시 만든다 (2: 머리 정보 값을 JSON 으로)
 
 
 @dataclass
@@ -58,32 +57,41 @@ def _origin_of(storage: str) -> str:
 
 
 def _front_matter(meta: dict) -> str:
+    """맨 위 머리 정보. 값은 JSON 으로 쓴다.
+
+    값에 줄바꿈(\r 포함)이 들어 있어도 한 줄에 남는다. 그래서 제목에 든 글이 다른 머리 정보처럼 읽히지 않는다.
+    """
     lines = ["---"]
     for k in ("id", "title", "space", "path", "url", "status", "labels", "version", "updated", "origin"):
         v = meta.get(k)
         if v in (None, "", []):
             continue
-        if isinstance(v, list):
-            v = ", ".join(v)
-        lines.append(f"{k}: {str(v).replace(chr(10), ' ')}")
+        lines.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
     lines.append("---")
     return "\n".join(lines) + "\n\n"
 
 
 def read_page(path: str) -> tuple[dict, str]:
-    """내려받은 쪽 파일을 읽는다. (머리 정보, 본문)."""
-    with open(path, encoding="utf-8") as f:
+    """내려받은 쪽 파일을 읽는다. (머리 정보, 본문). 쪽 번호는 파일 이름에서 정한다."""
+    with open(path, encoding="utf-8", newline="") as f:
         text = f.read()
     meta: dict = {}
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         if end != -1:
             for line in text[4:end].split("\n"):
-                k, _, v = line.partition(": ")
-                meta[k.strip()] = v.strip()
+                k, sep, v = line.partition(": ")
+                k = k.strip()
+                if not sep or k in meta:  # 같은 키가 또 오면 처음 것을 쓴다
+                    continue
+                try:
+                    meta[k] = json.loads(v)
+                except ValueError:
+                    continue
             text = text[end + 5:]
-    if "labels" in meta:
-        meta["labels"] = [x.strip() for x in meta["labels"].split(",") if x.strip()]
+    meta["id"] = os.path.basename(path)[:-3] if path.endswith(".md") else meta.get("id", "")
+    if not isinstance(meta.get("labels"), list):
+        meta["labels"] = []
     return meta, text.lstrip("\n")
 
 
@@ -119,39 +127,38 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
         listing = {str(p["id"]): p for p in client.paged(f"/api/v2/spaces/{space_id}/pages",
                                                           {"limit": 250, "status": "current"})}
 
-        def title_path(pid: str) -> list[str]:
-            """쪽 위의 폴더·쪽 제목들 (공간 첫 쪽은 뺀다)."""
+        def title_path(pid: str) -> tuple[list[str], bool]:
+            """쪽 위의 폴더·쪽 제목들 (공간 첫 쪽은 뺀다)과, 끝까지 읽었는지."""
             out: list[str] = []
             cur = listing.get(pid)
-            guard = 0
-            while cur and guard < 30:
-                guard += 1
+            for _ in range(30):
                 parent, ptype = str(cur.get("parentId") or ""), cur.get("parentType") or "page"
                 if not parent or parent == home:
-                    break
+                    return list(reversed(out)), True
                 if ptype == "folder":
                     if parent not in folders:
                         try:
                             folders[parent] = client._call("GET", f"/api/v2/folders/{parent}") or {}
                         except ConfluenceError:
-                            folders[parent] = {}
+                            return [], False  # 오류를 빈 폴더로 기억하지 않는다. 다음에 다시 읽는다
                     cur = folders[parent]
-                    if cur.get("title"):
-                        out.append(cur["title"])
-                    if not cur:
-                        break
-                    continue
-                cur = listing.get(parent)
-                if cur:
-                    out.append(cur["title"])
-            return list(reversed(out))
+                else:
+                    cur = listing.get(parent)
+                if not cur or not cur.get("title"):
+                    return [], False
+                out.append(cur["title"])
+            return [], False
 
         for pid, page in listing.items():
             if pid == home:
                 continue
             result.total += 1
             title = page.get("title") or ""
-            crumbs = title_path(pid)
+            crumbs, whole = title_path(pid)
+            if not whole:
+                # 위치를 모르면 "뺄 쪽"인지 판단할 수 없다. 두지 않는다(전에 받은 파일도 아래에서 지운다)
+                result.failed.append((title, "쪽 위치(폴더)를 다 읽지 못했다"))
+                continue
             if any(x in t for x in exclude for t in crumbs + [title]):
                 result.excluded += 1
                 continue
@@ -172,7 +179,6 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
                 result.failed.append((title, str(e)))
                 continue
             text = storage2text.to_text(storage)
-            findings = [f for f in secretscan.scan(text) if f.key not in allow_lines]
             meta = {
                 "id": pid, "title": title, "space": key, "path": path_str,
                 "url": f"https://{site}/wiki" + str(((full.get("_links") or {}).get("webui")) or f"/spaces/{key}/pages/{pid}"),
@@ -180,15 +186,19 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
                 "updated": str((full.get("version") or {}).get("createdAt") or "")[:10],
                 "origin": _origin_of(storage),
             }
+            content = _front_matter(meta) + f"# {title}\n\n" + text
+            findings = [f for f in secretscan.scan(content) if f.key not in allow_lines]
             entry = {k: meta[k] for k in ("title", "space", "path", "status", "version", "updated")}
             if findings:
-                result.blocked.append((pid, title, sorted({f.kind for f in findings})))
+                if secretscan.scan(f"{title}\n{path_str}"):
+                    entry["title"] = entry["path"] = "(비밀값 검사에 걸려 숨김)"
+                result.blocked.append((pid, entry["title"], sorted({f.kind for f in findings})))
                 entry["blocked"] = sorted({f"{f.kind}@{f.line}:{f.key}" for f in findings})
                 if os.path.exists(file_path):
                     os.remove(file_path)
             else:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write(_front_matter(meta) + f"# {title}\n\n" + text)
+                with open(file_path, "w", encoding="utf-8", newline="") as f:
+                    f.write(content)
             known[pid] = entry
             result.downloaded += 1
 

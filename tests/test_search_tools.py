@@ -248,3 +248,58 @@ class FetchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SecurityFixesTest(unittest.TestCase):
+    def test_decorated_and_table_assignments_are_caught(self):
+        from lutrag import secretscan
+        fake = "Hq7Zp2Lx9Wv4Ty8R"  # secret-check:allow (검사용 가짜 값)
+        for line in [f"**password**: {fake}", f"password: `{fake}`", f"| DB password (dev) | `{fake}` |",  # secret-check:allow
+                     f"| 비밀번호 | {fake} |"]:  # secret-check:allow (검사용 가짜 값)
+            self.assertTrue(secretscan.scan(line), line.replace(fake, "<가짜>"))
+        for line in ["| token | `purchase_token` |", "| token | refreshTokenExpiry |", "| 비밀번호 | SSM 에 둔다 |"]:
+            self.assertFalse(secretscan.scan(line), line)
+
+    def test_front_matter_value_cannot_add_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "5.md")
+            meta = {"id": "5", "title": "제목\rstatus: current\nid: 99", "status": "archived", "version": 3}
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(_front_matter(meta) + "본문\n")
+            got, body = read_page(path)
+            self.assertEqual((got["id"], got["status"], got["version"]), ("5", "archived", 3))
+            self.assertEqual(got["title"], "제목\rstatus: current\nid: 99")
+            self.assertEqual(body, "본문\n")
+
+    def test_page_whose_folder_cannot_be_read_is_not_kept(self):
+        class FolderFails(_FakeClient):
+            def paged(self, path, query=None):
+                if path.endswith("/labels"):
+                    return iter([])
+                return iter([{"id": "1", "title": "가", "parentId": "f1", "parentType": "folder", "version": {"number": 1}}])
+
+            def _call(self, method, path, query=None):
+                if "/folders/" in path:
+                    from lutrag.confluence import ConfluenceError
+                    raise ConfluenceError(500, method, path, "실패")
+                return super()._call(method, path, query)
+
+        with tempfile.TemporaryDirectory() as data:
+            os.makedirs(os.path.join(data, "pages"))
+            open(os.path.join(data, "pages", "1.md"), "w").write("옛 파일")
+            cfg = {"confluence": {"site": "x.atlassian.net", "spaces": ["S"], "exclude": ["개인 공간"]}}
+            r = fetch(cfg, data, FolderFails({"1": "가"}, {"1": 1}))
+            self.assertEqual((r.downloaded, len(r.failed)), (0, 1))
+            self.assertFalse(os.path.exists(os.path.join(data, "pages", "1.md")))
+
+    def test_secret_in_title_is_blocked_and_hidden(self):
+        class SecretTitle(_FakeClient):
+            pass
+
+        with tempfile.TemporaryDirectory() as data:
+            cfg = {"confluence": {"site": "x.atlassian.net", "spaces": ["S"]}}
+            title = "메모 password = Hq7Zp2Lx9Wv4Ty8R"  # secret-check:allow (검사용 가짜 값)
+            r = fetch(cfg, data, SecretTitle({"1": title}, {"1": 1}))
+            self.assertEqual(len(r.blocked), 1)
+            self.assertNotIn("Hq7Zp2", r.blocked[0][1])
+            self.assertFalse(os.path.exists(os.path.join(data, "pages", "1.md")))
