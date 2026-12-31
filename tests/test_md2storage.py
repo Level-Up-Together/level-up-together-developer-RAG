@@ -79,6 +79,7 @@ class ConvertTest(unittest.TestCase):
 
     def test_placeholder_characters_from_input_are_removed(self):
         for text in ["\ue0000\ue001 `코드` \ue0000\ue001", "&#xe000;0&#xE001; `x`", "&#57344;1&#57345;",
+                     "&#&#xe000;xe000;0&#&#xe001;xe001; `x`", "[`a` &#xe000;0&#xe001;](docs/a.md)",
                      "`\ue0000\ue001`", "**\ue0005\ue001**"]:
             out = m.convert(text)
             self.assertTrue(m.is_well_formed(out), repr(text))

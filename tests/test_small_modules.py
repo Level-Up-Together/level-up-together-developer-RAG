@@ -114,6 +114,18 @@ class SecretScanTest(unittest.TestCase):
         self.assertEqual(found.line, 2)
         self.assertNotIn("Ab3", repr(found))
 
+    def test_more_key_shapes_are_caught(self):
+        begin = "-----BEGIN " + "PRIVATE KEY-----"
+        end = "-----END " + "PRIVATE KEY-----"
+        ed25519 = "MC4CAQAwBQYDK2VwBCIEI" + "Ab3x9Zq7" * 5 + "Kq1"  # 64자, 끝 표시까지 있는 짧은 키
+        self.assertEqual(len(ed25519), 64)
+        self.assertEqual(self.kinds(begin + "\n" + ed25519 + "\n" + end), ["개인 키"])
+        body = "Ab3+/9" * 40
+        after_text = begin + " (테스트 서버용)\n" + body[:64] + "\n" + body[64:] + "\n" + end
+        self.assertEqual(self.kinds(after_text), ["개인 키"])  # 머리말 줄에 글이 붙어 있어도
+        decorated = "\n".join([begin, '    "' + body[:64] + '",', "    # 줄 사이 설명", '    "' + body[64:] + '",', end])
+        self.assertEqual(self.kinds(decorated), ["개인 키"])  # 꾸밈이 붙은 본문 줄, 사이의 설명 한 줄
+
     def test_short_key_like_text_is_not_a_key(self):
         begin = "-----BEGIN " + "PRIVATE KEY-----"
         end = "-----END " + "PRIVATE KEY-----"

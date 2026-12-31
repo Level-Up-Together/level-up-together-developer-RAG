@@ -52,8 +52,6 @@ _BAD_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 _OPEN, _CLOSE = "\ue000", "\ue001"  # 사용자 영역 글자. 문서에서 들어오면 지운다
 _PLACEHOLDER = re.compile(_OPEN + r"(\d+)" + _CLOSE)
 _SENTINELS = re.compile("[" + _OPEN + _CLOSE + "]")
-# html.unescape 가 자리표시 글자를 만들어 내지 못하게, 그 글자가 되는 문자 참조를 먼저 지운다
-_SENTINEL_ENTITY = re.compile(r"&#(?:[xX]0*[eE]00[01]|0*5734[45]);?")
 
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _ESCAPED = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|<>~])")
@@ -177,11 +175,17 @@ class _Inline:
         return f"{_OPEN}{len(self.store) - 1}{_CLOSE}"
 
     def run(self, text: str) -> str:
-        s = self.mark(text)
+        return self.expand(self.mark(text))
+
+    def expand(self, s: str) -> str:
+        """자리표시를 맡겨 둔 조각으로 되돌린다.
+
+        조각은 자기보다 먼저 만든(번호가 작은) 조각만 가리킬 수 있다. 그래서 끝없이 돌지 않는다.
+        없는 번호는 지운다.
+        """
         done: dict[int, str] = {}
 
         def piece(i: int) -> str:
-            # 조각은 자기보다 먼저 만든(번호가 작은) 조각만 가리킬 수 있다. 그래서 끝없이 돌지 않는다.
             if i not in done:
                 done[i] = _PLACEHOLDER.sub(
                     lambda m: piece(int(m.group(1))) if int(m.group(1)) < i else "", self.store[i]
@@ -191,6 +195,18 @@ class _Inline:
         return _PLACEHOLDER.sub(
             lambda m: piece(int(m.group(1))) if int(m.group(1)) < len(self.store) else "", s
         )
+
+    @staticmethod
+    def _unescape(s: str) -> str:
+        """문자 참조(&amp; 등)를 푼다. 자리표시는 건드리지 않고, 풀어서 생긴 자리표시 글자는 지운다."""
+        parts = _PLACEHOLDER.split(s)
+        out = []
+        for k, part in enumerate(parts):
+            if k % 2:  # 자리표시의 번호
+                out.append(_OPEN + part + _CLOSE)
+            else:
+                out.append(_SENTINELS.sub("", html.unescape(part)))
+        return "".join(out)
 
     def mark(self, s: str) -> str:
         s = _CODE_SPAN.sub(self._code, s)
@@ -205,7 +221,7 @@ class _Inline:
         s = _SUMMARY.sub(lambda m: self.keep("<strong>" + self.mark(m.group(1)) + "</strong>"), s)
         s = _KBD.sub(self._small_tag, s)
         s = _HTML_DROP.sub("", s)
-        s = _esc(html.unescape(_SENTINEL_ENTITY.sub("", s)))
+        s = _esc(self._unescape(s))
         s = _BOLD.sub(r"<strong>\1</strong>", s)
         s = _BOLD_U.sub(r"<strong>\1</strong>", s)
         s = _STRIKE.sub(r"<s>\1</s>", s)
@@ -274,9 +290,7 @@ class _Inline:
 
     def _plain(self, label: str) -> str:
         """링크 글자에서 표시를 벗긴다. 앞에서 치워 둔 코드 조각도 글자로 되돌린다."""
-        while _PLACEHOLDER.search(label):
-            label = _PLACEHOLDER.sub(lambda m: self.store[int(m.group(1))], label)
-        return plain_text(label)
+        return _SENTINELS.sub("", plain_text(self.expand(label)))
 
     def _bare(self, m: re.Match) -> str:
         url = m.group(0)

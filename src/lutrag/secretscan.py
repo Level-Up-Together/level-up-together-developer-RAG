@@ -74,31 +74,48 @@ def scan(text: str) -> list[Finding]:
 
 
 _PEM_HEADER = re.compile(r"^[A-Za-z][A-Za-z-]*:\s")  # Proc-Type: 4,ENCRYPTED / DEK-Info: … 같은 머리 줄
-_EDGE = "`>|\"',;\\ \t"
-MIN_KEY_BODY = 100
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{16,}")
+MIN_BODY_WITH_END = 40  # 끝 표시까지 있으면 이만큼부터 키로 본다 (Ed25519 PKCS#8 본문이 64자)
+MIN_BODY_OPEN = 100  # 끝 표시가 없으면 이만큼부터
+MAX_PROSE_LINES = 3  # 키 본문이 아닌 줄이 이만큼 이어지면 그만 본다
+
+
+def _base64_part(line: str) -> int:
+    """줄에서 키 본문으로 볼 base64 글자 수. 줄의 대부분이 base64 일 때만 센다."""
+    runs = _BASE64_RUN.findall(line)
+    chars = sum(len(r) for r in runs)
+    visible = len(re.sub(r"\s", "", line))
+    return chars if visible and chars >= 0.8 * visible else 0
 
 
 def _looks_like_real_key(same_line_rest: str, next_lines: list[str]) -> bool:
     """머리말 뒤에 실제 키 본문이 있는가.
 
     문서에는 "키는 이렇게 생겼다"는 예시로 머리말만 적는 일이 있다. 그것은 비밀값이 아니다.
-    머리말 뒤(같은 줄 포함)에 base64 글자가 100자 넘게 이어지면 진짜 키로 본다.
-    설정 파일처럼 줄바꿈을 `\n` 글자로 이어 쓴 키도 줄로 풀어서 본다.
+    - 머리말과 같은 줄, 그 뒤의 줄들을 따로 본다. 머리말 줄에 다른 글이 붙어 있어도 다음 줄을 본다.
+    - 따옴표·쉼표·`>` 같은 꾸밈이 붙은 본문 줄도 센다. 본문이 아닌 줄은 건너뛰고, 3줄 이어지면 그만 본다.
+    - 설정 파일처럼 줄바꿈을 `\n` 글자로 이어 쓴 키도 줄로 풀어서 본다.
+    - 끝 표시까지 있으면 본문 40자, 없으면 100자부터 키로 본다.
     """
     tail = same_line_rest + "\n" + "\n".join(next_lines)
     tail = tail.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
     body = 0
+    prose = 0
     for raw in tail.split("\n"):
         end = _KEY_END.search(raw)
         piece = raw[: end.start()] if end else raw
-        s = piece.strip(_EDGE)
-        if s and _PEM_HEADER.match(s):
-            continue
-        if s and not re.fullmatch(r"[A-Za-z0-9+/=]+", s):
-            if body == 0:
-                return False  # 머리말 바로 뒤가 보통 글이면 예시다
+        stripped = piece.strip()
+        if stripped and not _PEM_HEADER.match(stripped.lstrip("`>|\"' ")):
+            got = _base64_part(piece)
+            if got:
+                body += got
+                prose = 0
+            else:
+                prose += 1
+        if end:
+            return body >= MIN_BODY_WITH_END
+        if body >= MIN_BODY_OPEN:
+            return True
+        if prose >= MAX_PROSE_LINES:
             break
-        body += len(s)
-        if end or body >= MIN_KEY_BODY:
-            break
-    return body >= MIN_KEY_BODY
+    return body >= MIN_BODY_OPEN
