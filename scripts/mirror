@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 레포 문서를 Confluence 에 복사한다. 쓰는 법은 README 의 "레포 문서 복사" 를 본다.
+#   scripts/mirror              계획만 본다 (네트워크를 쓰지 않는다)
+#   scripts/mirror --remote     Confluence 와 견준다 (읽기만)
+#   scripts/mirror --apply      올린다
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# macOS: 토큰 환경 변수가 없으면 키체인에서 읽는다. Confluence 에 들어가는 명령일 때만 읽는다.
+#   넣는 법은 README "레포 문서 복사 > 준비" (security 가 직접 묻게 하면 128자에서 잘린다)
+needs_login=0
+for arg in "$@"; do
+  case "$arg" in --remote|--apply) needs_login=1 ;; esac
+done
+if [ "$needs_login" = 1 ] && [ -z "${CONFLUENCE_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
+  item="${LUTRAG_KEYCHAIN_ITEM:-lutrag-confluence}"
+  if token=$(security find-generic-password -s "$item" -w 2>/dev/null); then
+    export CONFLUENCE_TOKEN="$token"
+    if [ -z "${CONFLUENCE_EMAIL:-}" ]; then
+      email=$(security find-generic-password -s "$item" 2>/dev/null | sed -n 's/^ *"acct"<blob>="\(.*\)"$/\1/p')
+      if [ -n "$email" ]; then export CONFLUENCE_EMAIL="$email"; fi
+    fi
+  fi
+  unset token
+fi
+
+PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m lutrag.mirror "$@"
