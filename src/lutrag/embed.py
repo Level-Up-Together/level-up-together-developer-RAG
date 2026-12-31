@@ -4,7 +4,8 @@
 그래서 "길드장"으로 물어도 "길드 마스터"를 적은 문서를 찾는다.
 
 - 모델 파일(GGUF)은 `models/` 에 둔다. git 에 올리지 않는다. 받는 법은 README "뜻 색인".
-- 서버는 이 컴퓨터 안(127.0.0.1)에서만 듣는다. 문서는 밖으로 나가지 않는다.
+- 서버는 TCP 포트가 아니라 유닉스 소켓으로 듣는다. 소켓은 나만 들어갈 수 있는 임시 폴더(권한 700)에 둔다.
+  그래서 다른 프로그램이 그 자리를 먼저 차지해 문서를 받아 가지 못한다. 문서는 밖으로 나가지 않는다.
 - 모델 파일이 없거나 서버가 뜨지 않으면 낱말 색인만 쓴다. 오류로 멈추지 않는다.
 """
 
@@ -16,13 +17,16 @@ import json
 import math
 import operator
 import os
+import http.client
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -54,6 +58,18 @@ class EmbedError(RuntimeError):
     pass
 
 
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+
 # 이 도구가 강제로 끝나도(SIGKILL) llama-server 가 남지 않게 지켜보는 작은 프로세스.
 # 2초마다 부모(이 도구)와 llama-server 를 보고, 부모가 없어지면 llama-server 를 끈다.
 _WATCHDOG = """
@@ -83,6 +99,8 @@ class Embedder:
         self.url = url.rstrip("/")  # 이미 떠 있는 서버를 쓸 때
         self.proc: Optional[subprocess.Popen] = None
         self.watchdog: Optional[subprocess.Popen] = None
+        self.sock_dir = ""
+        self.sock_path = ""
         st = os.stat(model_path) if os.path.exists(model_path) else None
         # 캐시 열쇠에 들어가는 모델 이름. 파일이 바뀌면 임베딩을 다시 만든다
         self.model_id = f"{os.path.basename(model_path)}:{st.st_size if st else 0}"
@@ -96,15 +114,15 @@ class Embedder:
         if not os.path.exists(self.model_path):
             raise EmbedError(f"모델 파일이 없다: {self.model_path}")
         binary = shutil.which(self.server_bin) or self.server_bin
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        self.sock_dir = tempfile.mkdtemp(prefix="lutrag-")  # 권한 700
+        self.sock_path = os.path.join(self.sock_dir, "embed.sock")
         log = open(self.log_path or os.devnull, "ab")
-        args = [binary, "-m", self.model_path, "--embeddings", "--pooling", "cls", "--host", "127.0.0.1",
-                "--port", str(port), "-c", "8192", "-b", "8192", "-ub", "8192", "-np", "1", "-ngl", "99"]
+        args = [binary, "-m", self.model_path, "--embeddings", "--pooling", "cls", "--host", self.sock_path,
+                "-c", "8192", "-b", "8192", "-ub", "8192", "-np", "1", "-ngl", "99"]
         try:
             self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         except OSError as e:
+            self._remove_sock_dir()
             raise EmbedError(f"llama-server 를 실행하지 못했다: {e}")
         finally:
             log.close()
@@ -112,21 +130,41 @@ class Embedder:
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
         atexit.register(self.close)
-        base = f"http://127.0.0.1:{port}"
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                raise EmbedError(f"llama-server 가 바로 끝났다 (종료 코드 {self.proc.returncode}). 로그: {self.log_path or '없음'}")
-            try:
-                with urllib.request.urlopen(base + "/health", timeout=2) as r:
-                    if r.status == 200:
-                        self.url = base
+                code = self.proc.returncode
+                self.close()
+                raise EmbedError(f"llama-server 가 바로 끝났다 (종료 코드 {code}). 로그: {self.log_path or '없음'}")
+            if os.path.exists(self.sock_path):
+                try:
+                    status, _ = self._request("GET", "/health", None, 2)
+                    if status == 200 and self.proc.poll() is None:
                         return
-            except (urllib.error.URLError, OSError):
-                pass
+                except OSError:
+                    pass
             time.sleep(0.3)
         self.close()
         raise EmbedError("llama-server 가 제때 뜨지 않았다")
+
+    def _request(self, method: str, path: str, body: Optional[bytes], timeout: float) -> tuple[int, bytes]:
+        if self.url:  # 설정에 적은, 이미 떠 있는 서버
+            req = urllib.request.Request(self.url + path, data=body, method=method,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read()
+        conn = _UnixConnection(self.sock_path, timeout)
+        try:
+            conn.request(method, path, body=body, headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            return r.status, r.read()
+        finally:
+            conn.close()
+
+    def _remove_sock_dir(self) -> None:
+        if self.sock_dir:
+            shutil.rmtree(self.sock_dir, ignore_errors=True)
+        self.sock_dir = self.sock_path = ""
 
     def close(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -135,12 +173,11 @@ class Embedder:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        if self.proc:
-            self.url = ""
         self.proc = None
         if self.watchdog and self.watchdog.poll() is None:
             self.watchdog.terminate()
         self.watchdog = None
+        self._remove_sock_dir()
 
     # ---- 임베딩
     def embed(self, texts: list[str]) -> list[array.array]:
@@ -148,14 +185,18 @@ class Embedder:
             return []
         self.start()
         body = json.dumps({"input": texts, "model": "embed"}).encode("utf-8")
-        req = urllib.request.Request(self.url + "/v1/embeddings", data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=300) as r:
-                data = json.load(r)["data"]
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            status, raw = self._request("POST", "/v1/embeddings", body, 300)
+            if status != 200:
+                raise EmbedError(f"임베딩 서버가 {status} 로 답했다")
+            data = json.loads(raw)["data"]
+        except (urllib.error.URLError, OSError, ValueError, KeyError, http.client.HTTPException) as e:
             raise EmbedError(f"임베딩을 받지 못했다: {e}")
         data.sort(key=lambda d: d.get("index", 0))
-        return [normalize(d["embedding"]) for d in data]
+        vecs = [normalize(d["embedding"]) for d in data]
+        if len(vecs) != len(texts):
+            raise EmbedError("임베딩 수가 글 수와 다르다")
+        return vecs
 
 
 def from_config(config: dict, config_dir: str, data_dir: str) -> Optional[Embedder]:

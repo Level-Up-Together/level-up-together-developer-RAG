@@ -450,3 +450,36 @@ class SemanticTest(unittest.TestCase):
         out = server.search_docs({"query": "구독 결제"})
         self.assertIn("낱말로만 찾았다", out)
         self.assertIn("구독 원장", out)
+
+
+class SecurityFixes5Test(unittest.TestCase):
+    def test_embedding_failure_still_publishes_new_lexical_index(self):
+        from lutrag.embed import EmbedError
+        with tempfile.TemporaryDirectory() as data:
+            pages = os.path.join(data, "pages")
+            os.makedirs(pages)
+            _write_page(pages, "1", "괜찮은 쪽", "본문 " * 30)
+            _write_page(pages, "2", "나중에 걸릴 쪽", "본문 " * 30)
+            search.build_index(data, embedder=_FakeEmbedder())
+            with open(os.path.join(pages, "2.md"), "a", encoding="utf-8") as f:
+                f.write("**password**: Hq7Zp2Lx9Wv4Ty8R\n")  # secret-check:allow (검사용 가짜 값)
+            _write_page(pages, "3", "새 쪽", "새 본문 " * 30)  # 새 임베딩이 필요하다
+
+            class Down(_FakeEmbedder):
+                def embed(self, texts):
+                    raise EmbedError("꺼짐")
+
+            logs = []
+            search.build_index(data, embedder=Down(), log=logs.append)
+            s = search.Searcher(data)
+            self.assertIsNone(s.page("2"))
+            self.assertIsNotNone(s.page("1"))
+            self.assertIsNotNone(s.page("3"))
+            self.assertFalse(s.has_vectors())
+            self.assertTrue(any("뜻 색인을 만들지 못했다" in x for x in logs))
+            s.close()
+
+    def test_embedder_uses_private_unix_socket(self):
+        from lutrag.embed import Embedder
+        e = Embedder("/없는/모델.gguf")
+        self.assertEqual((e.sock_dir, e.sock_path), ("", ""))

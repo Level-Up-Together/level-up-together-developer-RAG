@@ -121,10 +121,17 @@ def _embed_chunks(data_dir: str, con: sqlite3.Connection, embedder, *, batch: in
 
     캐시 열쇠는 (모델, 글)의 해시다. 바뀐 조각만 새로 만든다.
     """
+    cache = sqlite3.connect(os.path.join(data_dir, EMBED_CACHE))
+    try:
+        return _embed_with_cache(con, cache, embedder, batch=batch, log=log)
+    finally:
+        cache.close()
+
+
+def _embed_with_cache(con, cache, embedder, *, batch: int, log) -> tuple[int, int]:
     import hashlib
     from . import embed as E
 
-    cache = sqlite3.connect(os.path.join(data_dir, EMBED_CACHE))
     cache.execute("CREATE TABLE IF NOT EXISTS emb(key TEXT PRIMARY KEY, vec BLOB)")
     rows = con.execute("SELECT c.id, p.title, c.heading, c.text FROM chunks c JOIN pages p ON p.id = c.page_id").fetchall()
     todo: list[tuple[int, str, str]] = []
@@ -153,7 +160,6 @@ def _embed_chunks(data_dir: str, con: sqlite3.Connection, embedder, *, batch: in
     stale = [k for k in have if k not in used]  # 지금 색인에서 쓰지 않는 임베딩은 지운다
     cache.executemany("DELETE FROM emb WHERE key = ?", [(k,) for k in stale])
     cache.commit()
-    cache.close()
     con.execute("INSERT OR REPLACE INTO meta VALUES ('embed_model', ?)", (embedder.model_id,))
     return len(missing), len(rows) - len(missing)
 
@@ -212,10 +218,17 @@ def build_index(data_dir: str, *, max_chars: int = 1500, embedder=None, log=None
     con.execute("INSERT INTO meta VALUES ('schema', ?), ('built_at', ?)", (SCHEMA, time.strftime("%Y-%m-%dT%H:%M:%S")))
     if skipped and log:
         log(f"비밀값 검사에 걸려 색인에서 뺀 쪽 {skipped}개")
+    con.commit()  # 낱말 색인은 먼저 확정한다. 뜻 색인이 실패해도 새 낱말 색인은 나간다
     if embedder is not None:
-        made, reused = _embed_chunks(data_dir, con, embedder, log=log)
-        if log:
-            log(f"뜻 색인: 새로 만든 임베딩 {made}개 · 다시 쓴 것 {reused}개")
+        try:
+            made, reused = _embed_chunks(data_dir, con, embedder, log=log)
+            if log:
+                log(f"뜻 색인: 새로 만든 임베딩 {made}개 · 다시 쓴 것 {reused}개")
+        except Exception as e:  # 뜻 색인 실패가 지운 쪽·걸린 쪽을 옛 색인에 남기면 안 된다
+            con.rollback()
+            con.execute("DROP TABLE IF EXISTS vectors")
+            if log:
+                log(f"뜻 색인을 만들지 못했다 ({type(e).__name__}: {e}). 낱말 색인만 새로 만든다")
     con.commit()
     con.close()
     os.replace(tmp, os.path.join(data_dir, INDEX_FILE))
