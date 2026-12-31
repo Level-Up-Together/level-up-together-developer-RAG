@@ -80,8 +80,18 @@ MIN_BODY_OPEN = 100  # 끝 표시가 없으면 이만큼부터
 MAX_PROSE_LINES = 3  # 키 본문이 아닌 줄이 이만큼 이어지면 그만 본다
 
 
+_DECORATION = "`>|\"',;\\ \t"
+
+
 def _base64_part(line: str) -> int:
-    """줄에서 키 본문으로 볼 base64 글자 수. 줄의 대부분이 base64 일 때만 센다."""
+    """줄에서 키 본문으로 볼 base64 글자 수.
+
+    꾸밈(따옴표·쉼표·`>` 등)을 벗긴 줄 전체가 base64 면 길이와 상관없이 다 센다(짧게 끊어 쓴 키).
+    다른 글이 섞인 줄은 16자 넘는 base64 덩어리가 줄의 대부분일 때만 센다.
+    """
+    s = line.strip(_DECORATION)
+    if s and re.fullmatch(r"[A-Za-z0-9+/=]+", s):
+        return len(s)
     runs = _BASE64_RUN.findall(line)
     chars = sum(len(r) for r in runs)
     visible = len(re.sub(r"\s", "", line))
@@ -99,6 +109,7 @@ def _looks_like_real_key(same_line_rest: str, next_lines: list[str]) -> bool:
     """
     tail = same_line_rest + "\n" + "\n".join(next_lines)
     tail = tail.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+    has_end = bool(_KEY_END.search(tail))  # 끝 표시가 창 안에 있으면 본문이 아닌 줄이 이어져도 끝까지 본다
     body = 0
     prose = 0
     for raw in tail.split("\n"):
@@ -116,6 +127,6 @@ def _looks_like_real_key(same_line_rest: str, next_lines: list[str]) -> bool:
             return body >= MIN_BODY_WITH_END
         if body >= MIN_BODY_OPEN:
             return True
-        if prose >= MAX_PROSE_LINES:
+        if prose >= MAX_PROSE_LINES and not has_end:
             break
     return body >= MIN_BODY_OPEN

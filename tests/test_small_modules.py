@@ -126,6 +126,16 @@ class SecretScanTest(unittest.TestCase):
         decorated = "\n".join([begin, '    "' + body[:64] + '",', "    # 줄 사이 설명", '    "' + body[64:] + '",', end])
         self.assertEqual(self.kinds(decorated), ["개인 키"])  # 꾸밈이 붙은 본문 줄, 사이의 설명 한 줄
 
+    def test_key_wrapped_in_short_lines_is_caught(self):
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        end = "-----END " + "RSA PRIVATE KEY-----"
+        body = "Ab3+/9xQ" * 30
+        for width in (8, 10, 15):
+            lines = [body[i:i + width] for i in range(0, len(body), width)]
+            self.assertEqual(self.kinds("\n".join([begin] + lines + [end])), ["개인 키"], width)
+        spaced = "\n".join([begin, "설명 한 줄", "또 한 줄", "세 번째 설명", "넷째 줄", body[:64], body[64:128], end])
+        self.assertEqual(self.kinds(spaced), ["개인 키"])  # 끝 표시가 있으면 설명 줄이 이어져도 끝까지 본다
+
     def test_short_key_like_text_is_not_a_key(self):
         begin = "-----BEGIN " + "PRIVATE KEY-----"
         end = "-----END " + "PRIVATE KEY-----"
