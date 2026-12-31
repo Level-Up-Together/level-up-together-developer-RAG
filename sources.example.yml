@@ -60,3 +60,7 @@ status_labels:
   doc-current: 지금 문서     # 검색에서 위로 올린다
   doc-record: 그때 기록      # 날짜와 함께 보여 준다
   doc-archived: 보관         # 기본 검색에서 뺀다
+
+# 검색 도구가 내려받은 쪽과 색인을 두는 곳. 이 파일 기준 경로다. 비우면 data.
+search:
+  data_dir: data

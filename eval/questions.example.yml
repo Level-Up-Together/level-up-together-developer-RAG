@@ -1,0 +1,16 @@
+# 시험 질문 파일의 예시다. 실제 질문은 data/eval/questions.yml 에 둔다(git 에 올리지 않는다).
+# 실제 질문에는 내부 문서의 내용이 들어가기 때문이다.
+#
+#   scripts/rag eval              # data/eval/questions.yml 로 채점
+#   scripts/rag eval -v           # 틀린 질문의 상위 쪽 제목도 본다
+#
+# kind   exact   = 코드·이름·번호가 정확히 맞아야 찾는 질문
+#        concept = 문서와 다른 말로 물은 질문
+# expect 정답이 있는 쪽 제목의 일부. 하나라도 상위 5개 쪽 안에 들면 맞다.
+questions:
+  - q: "오류 코드 123456 은 언제 나와?"
+    kind: exact
+    expect: ["오류 코드 표"]
+  - q: "운영 서버를 새로 만들 때 순서"
+    kind: concept
+    expect: ["서버 재구축 런북"]

@@ -89,6 +89,21 @@ class Confluence:
                 return page
         return None
 
+    def paged(self, path: str, query: Optional[dict] = None) -> Iterator[dict]:
+        """v2 목록 API 를 끝까지 넘기며 결과를 하나씩 준다."""
+        while path:
+            res = self._call("GET", path, query) or {}
+            yield from res.get("results") or []
+            nxt = (res.get("_links") or {}).get("next") or ""
+            path, query = (nxt[len("/wiki"):] if nxt.startswith("/wiki") else nxt), None
+
+    def space(self, key: str) -> dict:
+        res = self._call("GET", "/api/v2/spaces", {"keys": key})
+        results = (res or {}).get("results") or []
+        if not results:
+            raise ConfluenceError(404, "GET", "/api/v2/spaces", f"공간 '{key}' 를 찾지 못했다")
+        return results[0]
+
     def search(self, cql: str) -> Iterator[dict]:
         """CQL 로 찾는다. 결과의 content 부분(id, title, type)을 차례로 준다."""
         path, query = "/rest/api/search", {"cql": cql, "limit": 100}
