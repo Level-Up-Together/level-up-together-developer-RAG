@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from . import secretscan, storage2text
 from .confluence import Confluence, ConfluenceError
 
-__all__ = ["fetch", "FetchResult", "status_of", "read_page", "PAGES_DIR"]
+__all__ = ["fetch", "FetchResult", "status_of", "read_page", "PAGES_DIR", "raw_values"]
 
 PAGES_DIR = "pages"
 FORMAT = "2"  # 파일 모양이 바뀌면 올린다. 그러면 모든 쪽을 다시 만든다 (2: 머리 정보 값을 JSON 으로)
@@ -54,6 +54,18 @@ def _origin_of(storage: str) -> str:
         return ""
     m = re.search(r"원본 <code>([^<]+)</code>", head)
     return m.group(1) if m else ""
+
+
+HIDDEN = "(비밀값 검사에 걸려 숨김)"
+
+
+def raw_values(meta: dict) -> str:
+    """머리 정보의 원래 값들 (비밀값 검사용)."""
+    vals = []
+    for k in ("title", "path", "origin", "url", "labels"):
+        v = meta.get(k)
+        vals.extend(v if isinstance(v, list) else [v])
+    return "\n".join(str(v) for v in vals if v)
 
 
 def _front_matter(meta: dict) -> str:
@@ -154,10 +166,11 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
                 continue
             result.total += 1
             title = page.get("title") or ""
+            shown = HIDDEN if secretscan.scan(title) else title  # 화면·목록에 찍는 제목
             crumbs, whole = title_path(pid)
             if not whole:
                 # 위치를 모르면 "뺄 쪽"인지 판단할 수 없다. 두지 않는다(전에 받은 파일도 아래에서 지운다)
-                result.failed.append((title, "쪽 위치(폴더)를 다 읽지 못했다"))
+                result.failed.append((shown, "쪽 위치(폴더)를 다 읽지 못했다"))
                 continue
             if any(x in t for x in exclude for t in crumbs + [title]):
                 result.excluded += 1
@@ -176,7 +189,7 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
                 storage = ((full.get("body") or {}).get("storage") or {}).get("value") or ""
                 labels = sorted({str(l.get("name")) for l in client.paged(f"/api/v2/pages/{pid}/labels", {"limit": 100})})
             except ConfluenceError as e:
-                result.failed.append((title, str(e)))
+                result.failed.append((shown, str(e)))
                 continue
             text = storage2text.to_text(storage)
             meta = {
@@ -187,11 +200,14 @@ def fetch(config: dict, data_dir: str, client: Confluence, *, allow_lines: set[s
                 "origin": _origin_of(storage),
             }
             content = _front_matter(meta) + f"# {title}\n\n" + text
-            findings = [f for f in secretscan.scan(content) if f.key not in allow_lines]
+            # 파일 그대로(JSON 으로 감싼 머리 정보)와 머리 정보의 원래 값을 둘 다 본다.
+            # JSON 은 따옴표 앞에 역슬래시를 넣어서, 원래 값에서는 걸릴 대입이 파일에서는 안 걸릴 수 있다.
+            findings = [f for f in secretscan.scan(content) + secretscan.scan(raw_values(meta) + "\n" + text)
+                        if f.key not in allow_lines]
             entry = {k: meta[k] for k in ("title", "space", "path", "status", "version", "updated")}
             if findings:
-                if secretscan.scan(f"{title}\n{path_str}"):
-                    entry["title"] = entry["path"] = "(비밀값 검사에 걸려 숨김)"
+                if secretscan.scan(raw_values(meta)):
+                    entry["title"] = entry["path"] = HIDDEN
                 result.blocked.append((pid, entry["title"], sorted({f.kind for f in findings})))
                 entry["blocked"] = sorted({f"{f.kind}@{f.line}:{f.key}" for f in findings})
                 if os.path.exists(file_path):

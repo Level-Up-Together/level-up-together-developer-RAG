@@ -44,11 +44,12 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
 # 마크다운 꾸밈(**굵게**, `코드`)과 표 칸(| 키 | 값 |)으로 쓴 대입.
 # Confluence 쪽을 글로 바꾸면 굵은 글씨·코드·표가 이 모양이 된다. 위의 대입 규칙은 이 모양을 놓친다.
 # 표에서는 키 뒤에 짧은 말("| DB password (dev) |")이 붙어도 본다.
-# 다만 값이 코드 이름 모양(purchase_token, refreshTokenExpiry)이면 비밀값으로 보지 않는다.
-# 표의 "token" 칸에는 필드 이름이 자주 들어가기 때문이다.
+# 예외는 하나뿐이다: 키가 token·api key 이고 표 칸이며, 값이 코드 이름 모양(purchase_token, refreshTokenExpiry)일 때.
+# 표의 "token" 칸에는 필드 이름이 자주 들어가기 때문이다. password·secret·비밀번호, 그리고 `:`·`=` 대입은 늘 걸린다.
+# 잘못 걸린 줄은 설정의 allow_lines(줄 지문)로 푼다.
 _DECORATED_ASSIGN = re.compile(
-    r"(?i)(?:password|passwd|secret|token|api[_-]?key|비밀번호)"
-    r"(?:[\"'`* ]*[:=]|[^|\n]{0,24}\|)[\"'`* ]*"
+    r"(?i)(password|passwd|secret|token|api[_-]?key|비밀번호)"
+    r"(?:([\"'`* ]*[:=])|[^|\n]{0,24}\|)[\"'`* ]*"
     r"([A-Za-z0-9+/_!@#%^&*-]{12,})"
 )
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
@@ -60,6 +61,12 @@ def _looks_like_name(value: str) -> bool:
         return False
     words = [w for piece in re.split(r"[_-]+", value) if piece for w in _WORD.findall(piece)]
     return bool(words) and sum(map(len, words)) / len(words) >= 3.5
+
+
+def _decorated_exempt(m: re.Match) -> bool:
+    keyword, assign, value = m.group(1).lower(), m.group(2), m.group(3)
+    is_table = assign is None
+    return is_table and (keyword == "token" or keyword.startswith("api")) and _looks_like_name(value)
 
 
 _KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
@@ -87,7 +94,7 @@ def scan(text: str) -> list[Finding]:
             continue
         kinds = {kind for kind, pattern in _PATTERNS if pattern.search(line)}
         if "비밀번호 · 키 대입" not in kinds and any(
-                not _looks_like_name(m.group(1)) for m in _DECORATED_ASSIGN.finditer(line)):
+                not _decorated_exempt(m) for m in _DECORATED_ASSIGN.finditer(line)):
             kinds.add("비밀번호 · 키 대입")
         for kind, _ in _PATTERNS:
             if kind in kinds:

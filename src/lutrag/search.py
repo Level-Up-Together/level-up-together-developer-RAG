@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 from . import chunk as chunker
 from . import secretscan
-from .fetch import PAGES_DIR, read_page
+from .fetch import PAGES_DIR, raw_values, read_page
 
 __all__ = ["tokens", "build_index", "Searcher", "Hit", "format_hits", "INDEX_FILE"]
 
@@ -130,6 +130,8 @@ def build_index(data_dir: str, *, max_chars: int = 1500) -> tuple[int, int]:
             if secretscan.scan(f.read()):  # 내려받을 때 걸렀지만, 색인 전에 머리 정보까지 한 번 더 본다
                 continue
         meta, body = read_page(path)
+        if secretscan.scan(raw_values(meta)):  # JSON 을 푼 머리 정보 값도 본다
+            continue
         pid = name[:-3]
         title = meta.get("title") or ""
         # 본문 맨 위의 "# 쪽 제목" 은 조각마다 제목으로 따로 넣으므로 뺀다

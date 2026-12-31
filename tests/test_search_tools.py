@@ -303,3 +303,19 @@ class SecurityFixesTest(unittest.TestCase):
             self.assertEqual(len(r.blocked), 1)
             self.assertNotIn("Hq7Zp2", r.blocked[0][1])
             self.assertFalse(os.path.exists(os.path.join(data, "pages", "1.md")))
+
+
+class SecurityFixes2Test(unittest.TestCase):
+    def test_name_exemption_only_for_token_table_cells(self):
+        from lutrag import secretscan
+        self.assertFalse(secretscan.scan("| token | refreshTokenExpiry |"))
+        self.assertTrue(secretscan.scan("| password | SignupPasswordField |"))
+        self.assertTrue(secretscan.scan("**token**: refreshTokenExpiry"))
+
+    def test_quoted_secret_in_title_is_caught_before_json_escaping(self):
+        with tempfile.TemporaryDirectory() as data:
+            cfg = {"confluence": {"site": "x.atlassian.net", "spaces": ["S"]}}
+            title = 'password = "Hq7Zp2Lx9Wv4Ty8R"'  # secret-check:allow (검사용 가짜 값)
+            r = fetch(cfg, data, _FakeClient({"1": title}, {"1": 1}))
+            self.assertEqual(len(r.blocked), 1)
+            self.assertNotIn("Hq7Zp2", r.blocked[0][1])
