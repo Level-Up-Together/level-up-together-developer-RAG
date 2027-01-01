@@ -118,7 +118,18 @@ git config core.hooksPath .githooks
 
 ### 자동 실행
 
-`.github/workflows/mirror-docs.yml` 이 매시간 한 번 돈다. Actions 화면에서 손으로 돌릴 수도 있다.
+`.github/workflows/mirror-docs.yml` 이 복사한다. 세 가지 때에 돈다.
+
+| 때 | 어떻게 |
+| --- | --- |
+| 레포 main 에 문서가 바뀐 push | 그 레포의 `.github/workflows/docs-to-confluence.yml` 이 이 작업을 부른다 |
+| 하루 한 번 (UTC 19:23) | 예약 실행. `[skip ci]` 커밋이나 부르기 실패로 빠진 것을 따라잡는 안전망이다 |
+| 손으로 | Actions 화면이나 `gh workflow run mirror-docs.yml` |
+
+- 처음에는 매시간 예약 실행만 두었다. GitHub 의 예약 실행은 제시간에 돈다는 약속이 없다. 2026-12-31 에 매시 실행 10번 중 1번만 돌았다. 이 조직의 매일 자정 작업은 지난 51일 동안 가운데 값으로 6시간 늦게 돌았다. 그래서 push 로 부르는 것을 주로 쓴다.
+- 부르는 작업 파일의 원본은 이 레포의 `ci/docs-to-confluence.yml` 이다. 복사할 레포를 더하면 그 레포에도 이 파일과 비밀값 `RAG_DISPATCH_TOKEN` 을 넣는다.
+- `RAG_DISPATCH_TOKEN` 은 이 레포 하나에만 "Actions 읽기·쓰기"가 되는 fine-grained 토큰이다. 그 토큰으로는 복사 작업을 부르는 것 말고 다른 레포에 아무것도 할 수 없다.
+- 부르는 작업은 비공개 레포의 Actions 시간을 쓴다. 한 번에 1분으로 센다(실제로는 10초쯤).
 
 - 이 레포는 공개라 Actions 사용 시간이 들지 않는다.
 - 비공개 레포 이름과 Confluence 주소·폴더 번호는 작업 파일에 적지 않는다. 비밀값 `MIRROR_CONFIG`(설정 파일 내용)에서 읽는다.
@@ -248,6 +259,7 @@ scripts/rag            검색 도구 (update · search · eval · serve)
 models/                뜻 색인 모델 파일 (git 에 올리지 않는다)
 eval/                  시험 질문 파일의 예시
 scripts/check-secrets.sh  커밋 전 비밀값 검사
+ci/docs-to-confluence.yml  각 레포에 두는 작업 파일의 원본 (문서가 바뀌면 복사 작업을 부른다)
 src/lutrag/            도구 코드
 tests/                 자동 검사
 .githooks/             커밋 전 검사
